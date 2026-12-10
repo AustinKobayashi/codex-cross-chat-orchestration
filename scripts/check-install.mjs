@@ -36,7 +36,7 @@ const timer = setTimeout(() => {
 }, 25000)
 
 try {
-  await call('initialize', { clientInfo: { name: 'cross-chat-install-check', version: '0.1.2' }, capabilities: { experimentalApi: true } })
+  await call('initialize', { clientInfo: { name: 'cross-chat-install-check', version: '0.1.4' }, capabilities: { experimentalApi: true } })
   child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n')
   const installed = await call('plugin/installed', { cwds: [process.cwd()] })
   const entry = installed.marketplaces.flatMap(m => m.plugins).find(p => p.id === 'team-inbox@persistent-team-local')
@@ -54,13 +54,17 @@ try {
     server = page.data.find(item => item.name === 'team_inbox') || server
     cursor = page.nextCursor
   } while (cursor && !server)
-  assert.equal(server?.serverInfo?.version, '0.1.2', 'Installed server did not start at the expected version')
-  assert.equal(Object.keys(server.tools).length, 14)
+  assert.equal(server?.serverInfo?.version, '0.1.4', 'Installed server did not start at the expected version')
+  assert.equal(Object.keys(server.tools).length, 16)
   assert.deepEqual(server.tools.project_update.inputSchema.required, ['project_id', 'chat_id', 'revision', 'instructions'])
   assert.deepEqual(server.tools.role_update.inputSchema.required, ['project_id', 'role_id', 'chat_id', 'revision', 'instructions'])
+  assert.deepEqual(server.tools.work_request_create.inputSchema.required, ['project_id', 'chat_id', 'request_key', 'title'])
+  assert.deepEqual(server.tools.work_request_update.inputSchema.required, ['project_id', 'chat_id', 'work_request_id', 'revision'])
+  assert.ok(server.tools.task_create.inputSchema.properties.work_request_id)
+  assert.ok(server.tools.task_update.inputSchema.properties.work_request_id)
   assert.deepEqual(server.tools.team_open._meta['openai/ui'].entrypoints, [{ type: 'thread' }])
   assert.ok(server.resources.some(r => r.uri === 'ui://team-inbox/panel.html'))
-  console.log('Verified setup skill, 14 live tools, context update schemas, conversation entrypoint and panel resource')
+  console.log('Verified setup skill, 16 live tools, context update schemas, conversation entrypoint and panel resource')
 } catch (error) {
   console.error(error.message)
   process.exitCode = 1

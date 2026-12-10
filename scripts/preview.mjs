@@ -11,13 +11,29 @@ export function seedDemo(store) {
   for (const [role_id, name, kind] of [['orchestrator', 'Orchestrator', 'orchestrator'], ['implementation', 'Implementation', 'specialist'], ['review', 'Review', 'specialist']]) {
     run('role_register', { role_id, name, kind, instructions: `Sample ${name.toLowerCase()} role.`, chat_id: `demo-${role_id}` })
   }
-  const first = run('task_create', { request_key: 'purchase-confirmation', title: 'Refine purchase confirmation', owner_role: 'implementation', chat_id: 'demo-orchestrator' })
-  run('task_update', { task_id: first.id, chat_id: 'demo-implementation', revision: 0, status: 'working', summary: 'The layout is ready. Other interface work can continue while you decide how much detail to show.' })
-  run('request_create', { task_id: first.id, chat_id: 'demo-implementation', request_key: 'confirmation-detail', kind: 'decision', question: 'How much detail should the confirmation show?', context: 'A compact summary keeps the purchase flow short. A full breakdown makes the individual costs visible before you confirm.', choices: ['Compact summary', 'Full breakdown'], blocking: false })
-  const second = run('task_create', { request_key: 'scan-results', title: 'Investigate missing scan results', owner_role: 'implementation', chat_id: 'demo-orchestrator' })
-  run('task_update', { task_id: second.id, chat_id: 'demo-implementation', revision: 0, status: 'working', summary: 'Checking which scan events reproduce the missing results.' })
-  const third = run('task_create', { request_key: 'map-review', title: 'Review fishing map navigation', owner_role: 'review', chat_id: 'demo-orchestrator' })
-  run('task_update', { task_id: third.id, chat_id: 'demo-review', revision: 0, status: 'accepted', summary: 'The review is accepted and will start after the current check.' })
+  const lead = 'demo-orchestrator'
+  const makeWork = (request_key, title) => run('work_request_create', { request_key, title, chat_id: lead })
+  const makeTask = (request_key, title, owner_role, work, status) => {
+    const task = run('task_create', { request_key, title, owner_role, chat_id: lead, ...(work ? { work_request_id: work.id } : {}) })
+    return run('task_update', { task_id: task.id, chat_id: lead, revision: 0, status })
+  }
+  const delivered = makeWork('setup', 'Set up the specialist team')
+  makeTask('setup-roles', 'Prepare specialist roles', 'implementation', delivered, 'completed')
+  makeTask('setup-review', 'Check team routing', 'review', delivered, 'completed')
+  run('work_request_update', { work_request_id: delivered.id, chat_id: lead, revision: 0, status: 'completed', summary: 'The sample team setup has been checked.' })
+  const confirming = makeWork('publish', 'Publish the plugin')
+  makeTask('package', 'Build the package', 'implementation', confirming, 'completed')
+  makeTask('package-review', 'Review the package', 'review', confirming, 'completed')
+  run('work_request_update', { work_request_id: confirming.id, chat_id: lead, revision: 0, status: 'review' })
+  const active = makeWork('grouped-inbox', 'Group inbox work by request')
+  makeTask('inbox-review', 'Review grouping and answers', 'review', active, 'accepted')
+  makeTask('inbox-build', 'Build the agreed grouping', 'implementation', active, 'accepted')
+  const first = makeTask('inbox-layout', 'Refine the grouped inbox', 'implementation', active, 'working')
+  run('request_create', { task_id: first.id, chat_id: lead, request_key: 'confirmation-detail', kind: 'decision', question: 'How much detail should the summary show?', context: 'Choose the detail that helps you follow this work.', choices: ['Compact summary', 'Full breakdown'] })
+  const saved = run('request_create', { task_id: first.id, chat_id: lead, request_key: 'ownership', kind: 'decision', question: 'Should the owning agent remain visible?', context: 'Agent names help you identify who is responsible.' })
+  run('request_answer', { request_id: saved.id, answer: 'Keep the agent name visible.' })
+  run('work_request_update', { work_request_id: active.id, chat_id: lead, revision: 0, status: 'working' })
+  makeTask('legacy-task', 'Investigate an earlier report', 'review', null, 'working')
 }
 
 export function createPreviewServer(store, html) {
@@ -57,7 +73,7 @@ export function createPreviewServer(store, html) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const store = new Store(fileURLToPath(new URL('../.local/preview.sqlite', import.meta.url)))
+  const store = new Store(fileURLToPath(new URL('../.local/grouped-preview.sqlite', import.meta.url)))
   seedDemo(store)
   const html = readFileSync(new URL('../plugins/team-inbox/dist/panel.html', import.meta.url), 'utf8')
   const server = createPreviewServer(store, html)
