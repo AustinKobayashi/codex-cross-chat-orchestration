@@ -1,15 +1,16 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps'
+import { App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts } from '@modelcontextprotocol/ext-apps'
 import { sendToChat } from './messages.mjs'
 
 const root = document.querySelector('#app')
 const preview = window.top === window.self
-let app, board = { projects: [] }, selected, filter = 'active', fingerprint, busy = false
-const expanded = new Set()
+let app, board = { projects: [] }, selected, filter = 'active', fingerprint, busy = false, message = ''
+const expanded = new Map()
 const drafts = new Map()
 const sent = new Set()
-const finished = task => ['completed', 'cancelled'].includes(task.status)
+const finished = item => ['completed', 'cancelled'].includes(item.status)
 const pending = task => task.requests.filter(r => ['open', 'answered'].includes(r.status))
-const labels = { submitted: 'Submitted', accepted: 'Accepted', working: 'In progress', blocked: 'Blocked', review: 'In review', completed: 'Completed', cancelled: 'Cancelled' }
+const labels = { submitted: 'Queued', accepted: 'Accepted', working: 'In progress', blocked: 'Blocked', review: 'In review', completed: 'Completed', cancelled: 'Cancelled' }
+const owner = task => board.roles.find(r => r.id === task.owner_role)?.name || task.owner_role
 
 function el(tag, className, text) {
   const node = document.createElement(tag)
@@ -22,14 +23,18 @@ function button(text, action, className) {
   const node = el('button', className, text)
   node.type = 'button'
   node.addEventListener('click', async () => {
+    const restoreFocus = document.activeElement === node
     node.disabled = true
     try { await action() } catch (error) { notice(error.message) }
-    finally { node.disabled = false }
+    finally { node.disabled = false
+      if (restoreFocus && document.activeElement === document.body) document.getElementById(node.id)?.focus({ preventScroll: true })
+    }
   })
   return node
 }
 
-function notice(message) {
+function notice(text) {
+  message = text
   const target = document.querySelector('#notice')
   if (target) target.textContent = message
 }
@@ -64,49 +69,111 @@ function artifactList(items) {
   return list
 }
 
+function status(text, tone = 'neutral') {
+  const node = el('span', `status ${tone}`)
+  const dot = el('span', 'dot')
+  dot.setAttribute('aria-hidden', 'true')
+  node.append(dot, el('span', '', text))
+  return node
+}
+
+function disclosure(id, className, initiallyOpen = false) {
+  const details = el('details', className)
+  details.open = expanded.get(id) ?? initiallyOpen
+  details.addEventListener('toggle', () => {
+    if (details.isConnected) expanded.set(id, details.open)
+  })
+  const summary = el('summary')
+  summary.id = `toggle-${id}`
+  const arrow = el('span', 'chevron')
+  arrow.setAttribute('aria-hidden', 'true')
+  summary.append(arrow)
+  details.append(summary)
+  return { details, summary }
+}
+
+function attention(tasks) {
+  const node = el('div', 'attention')
+  for (const [state, tone] of [['open', 'amber'], ['answered', 'blue']]) {
+    const relevant = tasks.filter(t => t.requests.some(r => r.status === state))
+    const count = relevant.reduce((sum, t) => sum + t.requests.filter(r => r.status === state).length, 0)
+    if (!count) continue
+    const label = state === 'open' ? `${count} ${count === 1 ? 'question needs' : 'questions need'} you` : `${count} ${count === 1 ? 'answer' : 'answers'} awaiting acknowledgement`
+    node.append(status(`${label} · ${[...new Set(relevant.map(owner))].join(', ')}`, tone))
+  }
+  return node
+}
+
 function renderRequest(request, task) {
-  const section = el('section', 'request')
-  const state = request.status === 'open' ? (request.blocking ? 'INPUT NEEDED · BLOCKS PART OF THIS TASK' : 'INPUT NEEDED')
-    : request.status === 'answered' ? 'ANSWER SAVED · AWAITING ACKNOWLEDGEMENT'
-      : request.status === 'withdrawn' ? 'WITHDRAWN' : 'ACKNOWLEDGED'
-  section.append(el('div', 'eyebrow', state), el('h2', '', request.question), el('p', 'subtle', request.context), artifactList(request.artifacts))
+  const section = el('section', 'question')
+  section.id = `request-${request.id}`
+  section.tabIndex = -1
+  const title = el('h3', '', request.question)
+  title.id = `question-${request.id}`
+  section.setAttribute('aria-labelledby', title.id)
+  section.append(title, el('p', 'byline', `Question from ${owner(task)}`))
+  if (request.context) section.append(el('p', 'subtle', request.context))
+  if (request.blocking && request.status === 'open') section.append(status('Input needed for part of this task', 'amber'))
+  section.append(artifactList(request.artifacts))
   if (request.status === 'open') {
     const form = el('form')
-    const label = el('label', '', 'Your response')
+    if (request.choices.length) {
+      const choices = el('div', 'choices')
+      for (const [index, choice] of request.choices.entries()) {
+        const option = button(choice, () => {
+          input.value = choice
+          drafts.set(request.id, choice)
+          input.focus()
+        })
+        option.id = `choice-${request.id}-${index}`
+        choices.append(option)
+      }
+      form.append(choices)
+    }
+    const composer = el('div', 'composer')
+    const label = el('label', 'visually-hidden', `Reply to ${owner(task)}: ${request.question}`)
     const input = el('textarea')
     input.id = `answer-${request.id}`
     input.maxLength = 12000
-    label.htmlFor = input.id
     input.required = true
+    input.placeholder = `Reply to ${owner(task)}...`
     input.value = drafts.get(request.id) || ''
+    label.htmlFor = input.id
     input.addEventListener('input', () => drafts.set(request.id, input.value))
-    if (request.choices.length) {
-      const choices = el('div', 'choices')
-      for (const choice of request.choices) choices.append(button(choice, () => { input.value = choice
-        drafts.set(request.id, choice)
-        input.focus()
-      }))
-      form.append(choices)
-    }
     const submit = el('button', 'primary', 'Save answer')
+    submit.id = `save-${request.id}`
     submit.type = 'submit'
-    form.append(label, input, submit)
+    const actions = el('div', 'composer-actions')
+    actions.append(el('span', 'subtle', 'Saves for the task owner'), submit)
+    composer.append(label, input, actions)
+    form.append(composer)
     form.addEventListener('submit', async event => {
       event.preventDefault()
+      if (busy) return
+      if (!input.value.trim()) {
+        notice('Enter an answer before saving.')
+        input.focus()
+        return
+      }
       submit.disabled = true
       busy = true
       try {
         await call('request_answer', { project_id: selected, request_id: request.id, answer: input.value })
         drafts.delete(request.id)
+        notice('Answer saved. Owner acknowledgement is still pending.')
         await refresh(true)
-      } catch (error) { notice(error.message) }
+        document.getElementById(section.id)?.focus()
+      } catch (error) { notice(error.message)
+        input.focus()
+      }
       finally { busy = false
         submit.disabled = false
       }
     })
     section.append(form)
-  } else if (request.answer) {
-    section.append(el('p', 'answer', request.answer))
+  } else {
+    section.append(status(request.status === 'answered' ? `Saved · Awaiting acknowledgement from ${owner(task)}` : request.status === 'acknowledged' ? 'Acknowledged' : 'Withdrawn', request.status === 'answered' ? 'blue' : 'neutral'))
+    if (request.answer) section.append(el('p', 'answer', request.answer))
     if (request.status === 'answered') {
       section.append(el('p', 'subtle', preview ? 'Saved in the preview. Chat delivery is available in the installed plugin.' : 'Send this saved answer to the current chat for routing. It may interrupt that chat\'s ongoing work.'))
       const send = button(sent.has(request.id) ? 'Sent to this chat' : 'Send to this chat', async () => {
@@ -115,8 +182,9 @@ function renderRequest(request, task) {
         )
         sent.add(request.id)
         render()
-        notice('Message submitted to this chat. Specialist acknowledgement is still pending.')
+        notice('Message submitted to this chat. Owner acknowledgement is still pending.')
       })
+      send.id = `send-${request.id}`
       send.disabled = preview || sent.has(request.id)
       section.append(send)
     }
@@ -126,49 +194,72 @@ function renderRequest(request, task) {
 }
 
 function renderTask(task) {
-  const details = el('details', 'task')
-  details.open = expanded.has(task.id)
-  details.addEventListener('toggle', () => { if (details.open) expanded.add(task.id)
-    else expanded.delete(task.id)
-  })
-  const summary = el('summary')
-  const top = el('div', 'topline')
-  top.append(el('span', `dot ${task.status}`), el('span', '', task.id), el('span', 'status', labels[task.status]))
-  const title = el('div', 'title')
-  const arrow = el('span', 'chevron', '›')
-  arrow.setAttribute('aria-hidden', 'true')
-  title.append(el('span', '', task.title), arrow)
-  const meta = el('div', 'meta')
-  meta.append(el('span', '', board.roles.find(r => r.id === task.owner_role)?.name || task.owner_role))
-  const open = task.requests.filter(r => r.status === 'open').length
-  const answered = task.requests.filter(r => r.status === 'answered').length
-  if (open) meta.append(el('span', 'badge', `${open} ${open === 1 ? 'request needs' : 'requests need'} you`))
-  else if (answered) meta.append(el('span', '', 'Answer awaiting acknowledgement'))
-  summary.append(top, title, meta)
-  const content = el('div', 'detail')
+  const { details, summary } = disclosure(task.id, 'task', pending(task).length > 0)
+  const title = el('div', 'task-heading')
+  title.append(el('span', 'task-title', task.title))
+  const byline = el('div', 'byline')
+  byline.append(el('span', 'owner', owner(task)), el('span', 'identifier', task.id))
+  title.append(byline)
+  const open = task.requests.some(r => r.status === 'open')
+  const answered = task.requests.some(r => r.status === 'answered')
+  const tone = open ? 'amber' : answered || ['working', 'review'].includes(task.status) ? 'blue' : task.status === 'completed' ? 'green' : 'neutral'
+  summary.append(title, status(open ? 'Needs your input' : answered ? 'Awaiting acknowledgement' : labels[task.status], tone))
+  const alerts = attention([task])
+  if (alerts.childElementCount) title.append(alerts)
+  const content = el('div', 'task-detail')
   if (task.summary) content.append(el('p', 'progress', task.summary))
   content.append(artifactList(task.artifacts))
   for (const request of pending(task)) content.append(renderRequest(request, task))
   if (!pending(task).length) content.append(el('p', 'subtle', 'No input needed.'))
   const history = task.requests.filter(r => ['acknowledged', 'withdrawn'].includes(r.status))
   if (history.length) {
-    const past = el('details', 'history')
-    past.append(el('summary', '', `Earlier decisions (${history.length})`))
-    for (const request of history) past.append(renderRequest(request, task))
-    content.append(past)
+    const past = disclosure(`history-${task.id}`, 'history')
+    past.summary.append(el('span', '', `Earlier decisions (${history.length})`))
+    for (const request of history) past.details.append(renderRequest(request, task))
+    content.append(past.details)
   }
-  details.append(summary, content)
+  details.append(content)
+  return details
+}
+
+function renderWorkRequest(work, tasks) {
+  const { details, summary } = disclosure(work.id, 'work-request', tasks.some(t => pending(t).length))
+  const heading = el('div', 'work-heading')
+  heading.append(el('span', 'work-title', work.title))
+  const meta = el('div', 'work-meta')
+  const label = work.status === 'review' ? 'Confirming outcome' : work.status === 'completed' ? 'Delivered' : labels[work.status]
+  const tone = work.status === 'completed' ? 'green' : ['working', 'review'].includes(work.status) ? 'blue' : 'neutral'
+  meta.append(status(label, tone), el('span', '', `${tasks.filter(t => t.status === 'completed').length} of ${tasks.length} tasks completed`))
+  const cancelled = tasks.filter(t => t.status === 'cancelled').length
+  if (cancelled) meta.append(el('span', '', `${cancelled} cancelled`))
+  heading.append(meta)
+  const alerts = attention(tasks)
+  const orchestrator = board.roles.find(r => r.kind === 'orchestrator')?.name || 'Orchestrator'
+  if (!alerts.childElementCount) alerts.append(status(work.status === 'completed' ? `No input needed · Confirmed by ${orchestrator}` : work.status === 'cancelled' ? 'No input needed · Cancelled' : tasks.length && tasks.every(finished) ? 'No input needed · Outcome not yet confirmed' : 'No input needed', tone))
+  heading.append(alerts)
+  summary.append(heading)
+  const children = el('div', 'tasks')
+  if (work.summary) children.append(el('p', 'progress', work.summary))
+  children.append(artifactList(work.artifacts))
+  for (const task of tasks) children.append(renderTask(task))
+  if (!tasks.length) children.append(el('p', 'subtle', 'No tasks assigned yet.'))
+  const footer = el('div', 'work-footer', work.status === 'completed' ? `Outcome confirmed by ${orchestrator}` : work.status === 'cancelled' ? `Cancelled by ${orchestrator}` : work.status === 'review' ? `${orchestrator} is confirming delivery.` : `Coordinated by ${orchestrator}`)
+  details.append(children, footer)
   return details
 }
 
 function render() {
+  const focused = document.activeElement
+  const focusId = focused?.id
+  const selection = focused?.tagName === 'TEXTAREA' ? [focused.selectionStart, focused.selectionEnd] : null
   root.replaceChildren()
   const header = el('header')
   const heading = el('div')
-  heading.append(el('div', 'eyebrow', preview ? 'CROSS-CHAT ORCHESTRATION · PREVIEW' : 'CROSS-CHAT ORCHESTRATION'), el('h1', '', 'Task inbox'))
+  heading.append(el('h1', '', 'Work requests'), el('p', 'byline', preview ? 'Cross-chat Orchestration · Preview' : 'Cross-chat Orchestration'))
   header.append(heading)
   if (board.projects.length) {
     const select = el('select')
+    select.id = 'project'
     select.setAttribute('aria-label', 'Project')
     for (const project of board.projects) {
       const option = el('option', '', project.name)
@@ -179,12 +270,13 @@ function render() {
     select.addEventListener('change', async () => {
       selected = select.value
       expanded.clear()
+      notice('')
       try { await refresh(true) } catch (error) { notice(error.message) }
     })
     header.append(select)
   }
   root.append(header)
-  const notification = el('div', 'notice')
+  const notification = el('div', 'notice', message)
   notification.id = 'notice'
   notification.setAttribute('role', 'status')
   root.append(notification)
@@ -201,32 +293,49 @@ function render() {
     if (preview) root.append(el('p', 'subtle', 'Team setup is available in the installed plugin. This preview does not send chat messages.'))
     return
   }
-  const active = board.tasks.filter(t => !finished(t))
-  const attention = board.tasks.filter(t => t.requests.some(r => r.status === 'open'))
-  const completed = board.tasks.filter(finished)
+  const groups = (board.work_requests || []).map(work => ({ work, tasks: board.tasks.filter(t => t.work_request_id === work.id) }))
+  const ungrouped = board.tasks.filter(t => !t.work_request_id)
+  const matches = (item, tasks, mode) => mode === 'input' ? tasks.some(t => t.requests.some(r => r.status === 'open')) : mode === 'completed' ? finished(item) : !finished(item)
   const filters = el('nav', 'filters')
-  filters.setAttribute('aria-label', 'Task filters')
-  for (const [value, label, count] of [['active', 'Active', active.length], ['input', 'Needs you', attention.length], ['completed', 'Finished', completed.length]]) {
+  filters.setAttribute('aria-label', 'Work request filters')
+  for (const [value, label] of [['active', 'Active'], ['input', 'Needs you'], ['completed', 'Finished']]) {
+    const count = groups.filter(g => matches(g.work, g.tasks, value)).length + ungrouped.filter(t => matches(t, [t], value)).length
     const tab = button(`${label} ${count}`, () => { filter = value
       render()
     })
+    tab.id = `filter-${value}`
     tab.setAttribute('aria-pressed', String(filter === value))
     filters.append(tab)
   }
   root.append(filters)
   const list = el('div')
-  list.id = 'tasks'
-  const tasks = filter === 'active' ? active : filter === 'input' ? attention : completed
-  for (const task of tasks) list.append(renderTask(task))
-  if (!tasks.length) list.append(el('p', 'empty', filter === 'input' ? 'Nothing needs your input right now.' : filter === 'completed' ? 'Completed tasks will appear here.' : 'No active tasks yet.'))
+  list.id = 'work-requests'
+  for (const group of groups.filter(g => matches(g.work, g.tasks, filter))) list.append(renderWorkRequest(group.work, group.tasks))
+  const loose = ungrouped.filter(t => matches(t, [t], filter))
+  if (loose.length) {
+    const section = el('section', 'ungrouped')
+    section.append(el('h2', '', 'Ungrouped tasks'))
+    for (const task of loose) section.append(renderTask(task))
+    list.append(section)
+  }
+  if (!list.childElementCount) list.append(el('p', 'empty', filter === 'input' ? 'Nothing needs your input right now.' : filter === 'completed' ? 'Finished work requests and tasks will appear here.' : 'No active work requests or tasks yet.'))
   root.append(list)
   const footer = el('footer')
-  footer.append(el('span', '', preview ? 'Sample project · Changes stay in this preview' : 'Updates automatically'), button('Refresh', () => refresh(true)))
+  const refreshButton = button('Refresh', () => refresh(true))
+  refreshButton.id = 'refresh'
+  footer.append(el('span', '', preview ? 'Sample project · Changes stay in this preview' : 'Updates automatically'), refreshButton)
   root.append(footer)
+  if (focusId) {
+    const replacement = document.getElementById(focusId)
+    replacement?.focus({ preventScroll: true })
+    if (replacement && selection) replacement.setSelectionRange(...selection)
+  }
 }
 
 async function refresh(force = false) {
-  const data = await call('team_read', selected ? { project_id: selected } : {})
+  const projectId = selected
+  const data = await call('team_read', projectId ? { project_id: projectId } : {})
+  if (projectId !== selected) return
   if (!selected && data.projects.length) {
     selected = data.projects[0].id
     return refresh(force)
@@ -237,16 +346,16 @@ async function refresh(force = false) {
     fingerprint = next
     render()
   }
-  notice('')
 }
 
 async function start() {
   render()
   if (!preview) {
-    app = new App({ name: 'Cross-chat Orchestration', version: '0.1.2' }, {})
+    app = new App({ name: 'Cross-chat Orchestration', version: '0.1.4' }, {})
     const theme = context => {
       if (context?.theme) applyDocumentTheme(context.theme)
       if (context?.styles?.variables) applyHostStyleVariables(context.styles.variables)
+      if (context?.styles?.css?.fonts) applyHostFonts(context.styles.css.fonts)
     }
     app.onhostcontextchanged = theme
     app.ontoolresult = result => {
@@ -259,7 +368,7 @@ async function start() {
   setInterval(async () => {
     if (busy || document.hidden || document.activeElement?.matches('textarea, select')) return
     busy = true
-    try { await refresh() } catch { notice('Could not refresh. Your last loaded tasks are still shown.') }
+    try { await refresh() } catch { notice('Could not refresh. Your last loaded work is still shown.') }
     finally { busy = false }
   }, 4000)
 }

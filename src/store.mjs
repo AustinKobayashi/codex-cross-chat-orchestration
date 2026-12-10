@@ -10,13 +10,15 @@ const key = z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/)
 const project = { project_id: key }
 const actor = { chat_id: text }
 const task = { ...project, task_id: z.string().regex(/^TASK-\d+$/) }
+const workRequestId = z.string().regex(/^WORK-\d+$/)
+const terminal = status => ['completed', 'cancelled'].includes(status)
 const request = { ...project, request_id: z.uuid() }
 const artifacts = z.array(z.object({ label: text, location: text }).strict()).max(30)
 const children = z.array(z.object({ id: text, assignment: text, status: text }).strict()).max(30)
 const define = (description, shape, readOnly = false) => ({ description, schema: z.object(shape).strict(), readOnly })
 
 export const operations = {
-  team_read: define('Read current shared project and role instructions with revisions, roster, tasks, requests and chat routing. Omit project_id to list projects.', { project_id: key.optional() }, true),
+  team_read: define('Read current shared project and role instructions with revisions, roster, work requests, tasks, questions and chat routing. Omit project_id to list projects.', { project_id: key.optional() }, true),
   project_create: define('Register a project. This does not create chats or authorize messaging.', { ...project, name: text, instructions: text }),
   project_update: define('The current orchestrator replaces shared project instructions. Read first and supply the project revision. Does not notify chats.', {
     ...project, ...actor, revision: z.int().nonnegative(), instructions: text
@@ -31,14 +33,22 @@ export const operations = {
   role_replace: define('Switch a role to a prepared replacement chat after old work has stopped or been reconciled. Does not stop old workers.', {
     ...project, role_id: key, previous_chat_id: text, ...actor, host_id: text.optional(), handoff: text
   }),
-  task_create: define('Register an assignment and allocate its stable task ID before dispatch. Reuse the same request_key on uncertain retries.', {
-    ...project, request_key: key, title: text, owner_role: key, ...actor
+  work_request_create: define('The current orchestrator registers a user outcome. Reuse request_key on uncertain retries. Does not dispatch tasks.', {
+    ...project, ...actor, request_key: key, title: text
   }),
-  task_update: define('Record an existing task checkpoint. Read first and supply its revision. Acceptance does not imply starting work.', {
+  work_request_update: define('The current orchestrator updates a user outcome using its current revision. Complete only after verifying delivery. Completion and cancellation require settled tasks and questions. Neither happens automatically.', {
+    ...project, ...actor, work_request_id: workRequestId, revision: z.int().nonnegative(),
+    title: text.optional(), status: z.enum(['submitted', 'working', 'review', 'completed', 'cancelled']).optional(),
+    summary: text.optional(), artifacts: artifacts.optional()
+  }),
+  task_create: define('Register an assignment, optionally beneath a same-project work request, and allocate its stable task ID before dispatch. Reuse request_key on uncertain retries. Retrying never moves an existing task.', {
+    ...project, request_key: key, title: text, owner_role: key, ...actor, work_request_id: workRequestId.optional()
+  }),
+  task_update: define('Record a task checkpoint using its current revision. Set work_request_id to associate or move it, or null to leave it ungrouped. Reopen a finished parent before changing membership or reopening work. Acceptance does not imply starting work.', {
     ...task, ...actor, revision: z.int().nonnegative(),
     status: z.enum(['submitted', 'accepted', 'working', 'blocked', 'review', 'completed', 'cancelled']).optional(),
     owner_role: key.optional(), summary: text.optional(), checkpoint: text.optional(), workspace: text.optional(), branch: text.optional(),
-    artifacts: artifacts.optional(), children: children.optional()
+    artifacts: artifacts.optional(), children: children.optional(), work_request_id: workRequestId.nullable().optional()
   }),
   request_create: define('Add a user decision, clarification, approval or manual action beneath its task. Keep internal questions out of the inbox.', {
     ...task, ...actor, request_key: key, kind: z.enum(['decision', 'clarification', 'approval', 'action']),
@@ -48,7 +58,7 @@ export const operations = {
   request_answer: define('Record the user\'s actual answer. Never infer consent. This does not send a message or complete the task.', { ...request, answer: text }),
   request_acknowledge: define('The currently assigned specialist acknowledges that it has received the saved answer. This does not complete the task.', { ...request, ...actor }),
   request_withdraw: define('Withdraw a request that is no longer needed, with an explanation.', { ...request, ...actor, reason: text }),
-  role_handoff: define('Read current shared project and role instructions with revisions, roster, assignments and outstanding requests needed to resume a role. No chats are changed.', { ...project, role_id: key }, true)
+  role_handoff: define('Read current project and role instructions with revisions, roster, work requests, role assignments and outstanding questions needed to resume a role. No chats are changed.', { ...project, role_id: key }, true)
 }
 
 export function defaultDatabase() {
@@ -94,6 +104,15 @@ export class Store {
           this.db.exec(`ALTER TABLE ${table} ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`)
         }
       }
+      this.db.exec(`CREATE TABLE IF NOT EXISTS work_requests (
+        number INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id),
+        request_key TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'submitted',
+        summary TEXT NOT NULL DEFAULT '', artifacts TEXT NOT NULL DEFAULT '[]',
+        revision INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, UNIQUE(project_id, request_key)
+      )`)
+      if (!this.all('PRAGMA table_info(tasks)').some(column => column.name === 'work_request_number')) {
+        this.db.exec('ALTER TABLE tasks ADD COLUMN work_request_number INTEGER REFERENCES work_requests(number)')
+      }
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -126,7 +145,26 @@ export class Store {
   }
 
   decodeTask(row) {
-    return { ...row, id: `TASK-${String(row.number).padStart(4, '0')}`, artifacts: JSON.parse(row.artifacts), children: JSON.parse(row.children) }
+    return { ...row, id: `TASK-${String(row.number).padStart(4, '0')}`, work_request_id: row.work_request_number == null ? null : `WORK-${String(row.work_request_number).padStart(4, '0')}`, artifacts: JSON.parse(row.artifacts), children: JSON.parse(row.children) }
+  }
+
+  decodeWorkRequest(row) {
+    return { ...row, id: `WORK-${String(row.number).padStart(4, '0')}`, artifacts: JSON.parse(row.artifacts) }
+  }
+
+  workRequest(projectId, id) {
+    const row = this.get('SELECT * FROM work_requests WHERE project_id = ? AND number = ?', projectId, Number(id.slice(5)))
+    if (!row) throw new Error('Work request not found in this project')
+    return this.decodeWorkRequest(row)
+  }
+
+  checkOrchestrator(projectId, chatId) {
+    const role = this.get("SELECT * FROM roles WHERE project_id = ? AND kind = 'orchestrator'", projectId)
+    if (chatId !== role?.chat_id) throw new Error('Chat is not the current orchestrator')
+  }
+
+  checkDeliveryScope(parent) {
+    if (parent && terminal(parent.status)) throw new Error('Reopen the finished work request before changing its task scope or reopening work')
   }
 
   decodeRequest(row) {
@@ -155,6 +193,7 @@ export class Store {
     return {
       projects, project: selected,
       roles: this.all('SELECT * FROM roles WHERE project_id = ? ORDER BY kind, name', projectId),
+      work_requests: this.all('SELECT * FROM work_requests WHERE project_id = ? ORDER BY number DESC', projectId).map(row => this.decodeWorkRequest(row)),
       tasks: this.all('SELECT * FROM tasks WHERE project_id = ? ORDER BY number DESC', projectId).map(row => ({
         ...this.decodeTask(row),
         requests: this.all('SELECT * FROM requests WHERE task_number = ? ORDER BY created_at', row.number).map(item => this.decodeRequest(item))
@@ -188,8 +227,7 @@ export class Store {
     this.project(a.project_id)
     if (name === 'project_update') {
       const row = this.project(a.project_id)
-      const orchestrator = this.get("SELECT * FROM roles WHERE project_id = ? AND kind = 'orchestrator'", a.project_id)
-      if (a.chat_id !== orchestrator?.chat_id) throw new Error('Chat is not the current orchestrator')
+      this.checkOrchestrator(a.project_id, a.chat_id)
       if (row.revision !== a.revision) throw new Error('Project changed. Read it again before updating.')
       this.run('UPDATE projects SET instructions = ?, revision = revision + 1 WHERE id = ?', a.instructions, a.project_id)
       return this.project(a.project_id)
@@ -224,15 +262,44 @@ export class Store {
       const role = this.role(a.project_id, a.role_id)
       return { ...board, role, tasks: board.tasks.filter(t => role.kind === 'orchestrator' || t.owner_role === role.id) }
     }
+    if (name === 'work_request_create') {
+      this.checkOrchestrator(a.project_id, a.chat_id)
+      const existing = this.get('SELECT * FROM work_requests WHERE project_id = ? AND request_key = ?', a.project_id, a.request_key)
+      if (existing) {
+        if (existing.title !== a.title) throw new Error('request_key belongs to a different work request')
+        return this.decodeWorkRequest(existing)
+      }
+      const inserted = this.run('INSERT INTO work_requests (project_id, request_key, title, updated_at) VALUES (?, ?, ?, ?)', a.project_id, a.request_key, a.title, new Date().toISOString())
+      return this.workRequest(a.project_id, `WORK-${inserted.lastInsertRowid}`)
+    }
+    if (name === 'work_request_update') {
+      this.checkOrchestrator(a.project_id, a.chat_id)
+      const row = this.workRequest(a.project_id, a.work_request_id)
+      if (row.revision !== a.revision) throw new Error('Work request changed. Read it again before updating.')
+      if (terminal(a.status)) {
+        if (this.get("SELECT number FROM tasks WHERE work_request_number = ? AND status NOT IN ('completed', 'cancelled')", row.number)) {
+          throw new Error('Finish or cancel outstanding tasks before finishing this work request')
+        }
+        if (this.get("SELECT r.id FROM requests r JOIN tasks t ON t.number = r.task_number WHERE t.work_request_number = ? AND r.status IN ('open', 'answered')", row.number)) {
+          throw new Error('Resolve or explicitly withdraw outstanding requests before finishing this work request')
+        }
+      }
+      const changes = Object.entries(a).filter(([key]) => !['project_id', 'work_request_id', 'chat_id', 'revision'].includes(key))
+      if (!changes.length) throw new Error('Supply at least one work request update')
+      this.run(`UPDATE work_requests SET ${changes.map(([key]) => `${key} = ?`).join(', ')}, revision = revision + 1, updated_at = ? WHERE number = ?`, ...changes.map(([key, value]) => key === 'artifacts' ? JSON.stringify(value) : value), new Date().toISOString(), row.number)
+      return this.workRequest(a.project_id, a.work_request_id)
+    }
     if (name === 'task_create') {
       this.role(a.project_id, a.owner_role)
       this.checkActor(a, a.chat_id)
       const existing = this.get('SELECT * FROM tasks WHERE project_id = ? AND request_key = ?', a.project_id, a.request_key)
+      const parent = a.work_request_id ? this.workRequest(a.project_id, a.work_request_id) : null
       if (existing) {
-        if (existing.title !== a.title || existing.owner_role !== a.owner_role) throw new Error('request_key belongs to a different assignment')
+        if (existing.title !== a.title || existing.owner_role !== a.owner_role || (a.work_request_id !== undefined && existing.work_request_number !== parent.number)) throw new Error('request_key belongs to a different assignment')
         return this.decodeTask(existing)
       }
-      const inserted = this.run('INSERT INTO tasks (project_id, request_key, title, owner_role, updated_at) VALUES (?, ?, ?, ?, ?)', a.project_id, a.request_key, a.title, a.owner_role, new Date().toISOString())
+      this.checkDeliveryScope(parent)
+      const inserted = this.run('INSERT INTO tasks (project_id, request_key, title, owner_role, updated_at, work_request_number) VALUES (?, ?, ?, ?, ?, ?)', a.project_id, a.request_key, a.title, a.owner_role, new Date().toISOString(), parent?.number ?? null)
       return this.task(a.project_id, `TASK-${inserted.lastInsertRowid}`)
     }
     if (name === 'task_update' || name === 'request_create') {
@@ -241,16 +308,24 @@ export class Store {
       if (name === 'task_update') {
         if (row.revision !== a.revision) throw new Error('Task changed. Read it again before updating.')
         if (a.owner_role) this.role(a.project_id, a.owner_role)
+        const parent = row.work_request_id ? this.workRequest(a.project_id, row.work_request_id) : null
+        const destination = a.work_request_id ? this.workRequest(a.project_id, a.work_request_id) : null
+        if (a.work_request_id !== undefined && (destination?.number ?? null) !== row.work_request_number) {
+          this.checkDeliveryScope(parent)
+          this.checkDeliveryScope(destination)
+        }
+        if (a.status && !terminal(a.status)) this.checkDeliveryScope(parent)
         if (a.status === 'completed' && this.get("SELECT id FROM requests WHERE task_number = ? AND status IN ('open', 'answered')", row.number)) {
           throw new Error('Resolve or explicitly withdraw outstanding requests before completing this task')
         }
-        const changes = Object.entries(a).filter(([key]) => !['project_id', 'task_id', 'chat_id', 'revision'].includes(key))
+        const changes = Object.entries(a).filter(([key]) => !['project_id', 'task_id', 'chat_id', 'revision'].includes(key)).map(([key, value]) => key === 'work_request_id' ? ['work_request_number', destination?.number ?? null] : [key, value])
         if (!changes.length) throw new Error('Supply at least one task update')
         const values = changes.map(([key, value]) => ['artifacts', 'children'].includes(key) ? JSON.stringify(value) : value)
         this.run(`UPDATE tasks SET ${changes.map(([key]) => `${key} = ?`).join(', ')}, revision = revision + 1, updated_at = ? WHERE number = ?`, ...values, new Date().toISOString(), row.number)
         return this.task(a.project_id, a.task_id)
       }
       if (['completed', 'cancelled'].includes(row.status)) throw new Error('Reopen the task before requesting more input')
+      if (row.work_request_id) this.checkDeliveryScope(this.workRequest(a.project_id, row.work_request_id))
       const existing = this.get('SELECT * FROM requests WHERE task_number = ? AND request_key = ?', row.number, a.request_key)
       if (existing) {
         const decoded = this.decodeRequest(existing)

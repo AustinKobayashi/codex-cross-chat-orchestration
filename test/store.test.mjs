@@ -191,11 +191,12 @@ test('context revisions reject stale updates from another connection', t => {
   assert.equal(current.role.instructions, 'Current role context')
 })
 
-test('upgrading a version 0.1.1 database preserves every record and reopening preserves context revisions', t => {
+for (const version of ['0.1.1', '0.1.2']) test(`upgrading a version ${version} database preserves every record and leaves existing tasks ungrouped`, t => {
   const folder = mkdtempSync(join(tmpdir(), 'team-upgrade-'))
   const path = join(folder, 'team.sqlite')
   const legacy = new DatabaseSync(path)
   legacy.exec(readFileSync(new URL('fixtures/v0.1.1.sql', import.meta.url), 'utf8'))
+  if (version === '0.1.2') legacy.exec('ALTER TABLE projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0; ALTER TABLE roles ADD COLUMN revision INTEGER NOT NULL DEFAULT 0; UPDATE projects SET revision = 3; UPDATE roles SET revision = 2;')
   const tables = ['projects', 'roles', 'tasks', 'requests']
   const before = Object.fromEntries(tables.map(table => [table, legacy.prepare(`SELECT * FROM ${table}`).all().map(row => ({ ...row }))]))
   legacy.close()
@@ -204,11 +205,12 @@ test('upgrading a version 0.1.1 database preserves every record and reopening pr
     rmSync(folder, { recursive: true, force: true })
   })
   for (const table of tables) {
-    const expected = before[table].map(row => ['projects', 'roles'].includes(table) ? { ...row, revision: 0 } : row)
+    const expected = before[table].map(row => ['projects', 'roles'].includes(table) ? { revision: 0, ...row } : table === 'tasks' ? { ...row, work_request_number: null } : row)
     assert.deepEqual(store.all(`SELECT * FROM ${table}`).map(row => ({ ...row })), expected)
   }
-  const project = store.execute('project_update', { project_id: 'legacy', chat_id: 'lead-chat', revision: 0, instructions: 'Updated shared context' })
-  const role = store.execute('role_update', { project_id: 'legacy', role_id: 'maker', chat_id: 'maker-chat', revision: 0, instructions: 'Updated role context' })
+  assert.deepEqual(store.execute('team_read', { project_id: 'legacy' }).work_requests, [])
+  const project = store.execute('project_update', { project_id: 'legacy', chat_id: 'lead-chat', revision: version === '0.1.1' ? 0 : 3, instructions: 'Updated shared context' })
+  const role = store.execute('role_update', { project_id: 'legacy', role_id: 'maker', chat_id: 'maker-chat', revision: version === '0.1.1' ? 0 : 2, instructions: 'Updated role context' })
   const reopened = new Store(path)
   try {
     const handoff = reopened.execute('role_handoff', { project_id: 'legacy', role_id: 'maker' })
@@ -217,6 +219,121 @@ test('upgrading a version 0.1.1 database preserves every record and reopening pr
     assert.equal(handoff.tasks[0].requests[0].answer, 'Approved')
     assert.equal(handoff.tasks[0].requests[0].acknowledged_by, 'maker-chat')
     assert.equal(handoff.tasks[0].children[0].id, 'child-one')
+    assert.equal(handoff.tasks[0].work_request_id, null)
     assert.equal(reopened.execute('project_create', { project_id: 'new-project', name: 'New project', instructions: 'New context' }).revision, 0)
   } finally { reopened.close() }
+})
+
+test('work requests are explicit, idempotent outcomes with current-orchestrator ownership', t => {
+  const { run, task, ask } = setup(t)
+  const question = ask()
+  const create = { chat_id: 'lead', request_key: 'outcome', title: 'Deliver an outcome' }
+  for (const chat_id of ['maker', 'unknown']) assert.throws(() => run('work_request_create', { ...create, chat_id }), /current orchestrator/)
+  const work = run('work_request_create', create)
+  assert.equal(work.id, 'WORK-0001')
+  assert.deepEqual(run('work_request_create', create), work)
+  assert.throws(() => run('work_request_create', { ...create, title: 'Different outcome' }), /different work request/)
+  assert.equal(run('team_read').tasks[0].work_request_id, null)
+  run('task_update', { task_id: task.id, chat_id: 'maker', revision: 0, work_request_id: work.id })
+  const taskArgs = { chat_id: 'lead', request_key: 'first', title: 'First task', owner_role: 'maker' }
+  assert.equal(run('task_create', taskArgs).work_request_id, work.id)
+  assert.equal(run('task_create', { ...taskArgs, work_request_id: work.id }).id, task.id)
+  const ungrouped = run('task_create', { ...taskArgs, request_key: 'ungrouped' })
+  assert.throws(() => run('task_create', { ...taskArgs, request_key: 'ungrouped', work_request_id: work.id }), /different assignment/)
+  assert.equal(run('team_read').tasks.find(t => t.id === ungrouped.id).work_request_id, null)
+  const handoff = run('role_handoff', { role_id: 'maker' })
+  assert.deepEqual(handoff.work_requests, [work])
+  assert.equal(handoff.tasks.find(t => t.id === task.id).requests[0].id, question.id)
+  run('role_replace', { role_id: 'lead', previous_chat_id: 'lead', chat_id: 'new-lead', handoff: 'Continue delivery.' })
+  assert.throws(() => run('work_request_update', { work_request_id: work.id, chat_id: 'lead', revision: 0, status: 'working' }), /current orchestrator/)
+  assert.throws(() => run('work_request_create', { ...create, request_key: 'new-outcome' }), /current orchestrator/)
+  assert.equal(run('work_request_update', { work_request_id: work.id, chat_id: 'new-lead', revision: 0, status: 'working' }).status, 'working')
+})
+
+test('association, reassociation and detachment preserve task data and enforce project, actor and revision bounds', t => {
+  const { run, task, ask } = setup(t)
+  const question = ask()
+  run('request_answer', { request_id: question.id, answer: 'One' })
+  const create = request_key => run('work_request_create', { chat_id: 'lead', request_key, title: request_key })
+  const first = create('first-outcome')
+  const second = create('second-outcome')
+  const before = run('team_read').tasks[0]
+  run('project_create', { project_id: 'other', name: 'Other', instructions: 'Other project' })
+  run('role_register', { project_id: 'other', role_id: 'lead', kind: 'orchestrator', name: 'Lead', instructions: 'Coordinate', chat_id: 'other-lead' })
+  const foreign = run('work_request_create', { project_id: 'other', chat_id: 'other-lead', request_key: 'foreign', title: 'Other outcome' })
+  const update = { task_id: task.id, chat_id: 'maker', revision: 0, work_request_id: first.id }
+  assert.throws(() => run('task_update', { ...update, chat_id: 'unknown' }), /not the current/)
+  assert.throws(() => run('task_update', { ...update, work_request_id: foreign.id }), /not found in this project/)
+  assert.throws(() => run('task_create', { request_key: 'bad', title: 'Wrong project', owner_role: 'maker', chat_id: 'lead', work_request_id: foreign.id }), /not found in this project/)
+  assert.throws(() => run('work_request_update', { work_request_id: foreign.id, chat_id: 'lead', revision: 0, summary: 'Wrong project' }), /not found in this project/)
+  run('task_update', update)
+  assert.throws(() => run('task_update', { ...update, work_request_id: second.id }), /Task changed/)
+  run('task_update', { ...update, revision: 1, work_request_id: second.id })
+  run('task_update', { ...update, revision: 2, work_request_id: null })
+  const after = run('team_read').tasks[0]
+  assert.deepEqual({ ...after, revision: before.revision, updated_at: before.updated_at }, before)
+  assert.equal(run('team_read').tasks.length, 1)
+})
+
+for (const finalStatus of ['completed', 'cancelled']) test(`${finalStatus} requires settled child tasks and questions, and reopening is explicit`, t => {
+  const { run, task, ask } = setup(t)
+  const work = run('work_request_create', { chat_id: 'lead', request_key: 'outcome', title: 'Outcome' })
+  run('task_update', { task_id: task.id, chat_id: 'maker', revision: 0, work_request_id: work.id })
+  const finish = { work_request_id: work.id, chat_id: 'lead', revision: 0, status: finalStatus }
+  assert.throws(() => run('work_request_update', finish), /outstanding tasks/)
+  const question = ask()
+  run('task_update', { task_id: task.id, chat_id: 'maker', revision: 1, status: 'cancelled' })
+  assert.throws(() => run('work_request_update', finish), /outstanding requests/)
+  run('request_answer', { request_id: question.id, answer: 'One' })
+  assert.throws(() => run('work_request_update', finish), /outstanding requests/)
+  assert.throws(() => run('request_acknowledge', { request_id: question.id, chat_id: 'lead' }), /not the current/)
+  run('request_acknowledge', { request_id: question.id, chat_id: 'maker' })
+  assert.equal(run('team_read').work_requests[0].status, 'submitted')
+  run('work_request_update', { ...finish, status: 'review' })
+  assert.equal(run('team_read').work_requests[0].status, 'review')
+  assert.throws(() => run('work_request_update', { ...finish, revision: 1, chat_id: 'maker' }), /current orchestrator/)
+  run('work_request_update', { ...finish, revision: 1 })
+  const update = { task_id: task.id, chat_id: 'maker', revision: 2 }
+  assert.throws(() => run('task_update', { ...update, status: 'working' }), /Reopen the finished work request/)
+  assert.throws(() => run('task_update', { ...update, work_request_id: null }), /Reopen the finished work request/)
+  assert.throws(() => run('task_create', { request_key: 'late-task', title: 'Late scope', owner_role: 'maker', chat_id: 'maker', work_request_id: work.id }), /Reopen the finished work request/)
+  const loose = run('task_create', { request_key: 'loose', title: 'Loose task', owner_role: 'maker', chat_id: 'maker' })
+  run('task_update', { task_id: loose.id, chat_id: 'maker', revision: 0, status: 'completed' })
+  assert.throws(() => run('task_update', { task_id: loose.id, chat_id: 'maker', revision: 1, work_request_id: work.id }), /Reopen the finished work request/)
+  run('task_update', { ...update, checkpoint: 'Preserved delivery evidence', artifacts: [{ label: 'Result', location: 'https://example.com/result' }] })
+  run('work_request_update', { ...finish, revision: 2, status: 'working' })
+  run('task_update', { ...update, revision: 3, status: 'working' })
+  assert.equal(run('team_read').tasks.find(t => t.id === task.id).status, 'working')
+})
+
+test('work request revisions and completion inspect current children across connections', t => {
+  const folder = mkdtempSync(join(tmpdir(), 'team-work-'))
+  const path = join(folder, 'team.sqlite')
+  const { run, task } = setup(t, path)
+  const other = new Store(path)
+  t.after(() => { other.close()
+    rmSync(folder, { recursive: true, force: true })
+  })
+  const work = run('work_request_create', { chat_id: 'lead', request_key: 'outcome', title: 'Outcome' })
+  run('work_request_update', { work_request_id: work.id, chat_id: 'lead', revision: 0, summary: 'Fresh outcome', artifacts: [{ label: 'Review', location: '/review.txt' }] })
+  const finish = { project_id: 'test', work_request_id: work.id, chat_id: 'lead', revision: 0, status: 'completed' }
+  assert.throws(() => other.execute('work_request_update', finish), /Work request changed/)
+  run('task_update', { task_id: task.id, chat_id: 'maker', revision: 0, work_request_id: work.id })
+  assert.throws(() => other.execute('work_request_update', { ...finish, revision: 1 }), /outstanding tasks/)
+  run('task_update', { task_id: task.id, chat_id: 'maker', revision: 1, status: 'completed' })
+  assert.equal(other.execute('work_request_update', { ...finish, revision: 1 }).status, 'completed')
+  assert.deepEqual(other.execute('team_read', { project_id: 'test' }), run('team_read'))
+})
+
+test('work request validation rejects extra hierarchy, invalid status, blank updates and unsafe values', t => {
+  const { run } = setup(t)
+  const create = { chat_id: 'lead', request_key: 'outcome', title: 'Outcome' }
+  const work = run('work_request_create', create)
+  const update = { chat_id: 'lead', work_request_id: work.id, revision: 0 }
+  for (const change of [{ parent_id: work.id }, { owner_role: 'maker' }, { revision: -1 }, { revision: 0.5 }, { revision: undefined }, { status: 'accepted' }, { title: ' ' }, { title: 'x'.repeat(12001) }, {}]) {
+    assert.throws(() => run('work_request_update', { ...update, ...change }))
+  }
+  assert.throws(() => run('work_request_create', { ...create, work_request_id: work.id }))
+  assert.throws(() => run('work_request_update', { ...update, work_request_id: 'TASK-0001', status: 'working' }))
+  assert.deepEqual(run('team_read').work_requests, [work])
 })

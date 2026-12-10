@@ -9,7 +9,7 @@ const html = readFileSync(new URL('./panel.html', import.meta.url), 'utf8')
 const result = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data })
 
 serveStdio(() => {
-  const server = new McpServer({ name: 'team-inbox', title: 'Cross-chat Orchestration', version: '0.1.2' })
+  const server = new McpServer({ name: 'team-inbox', title: 'Cross-chat Orchestration', version: '0.1.4' })
   for (const [name, operation] of Object.entries(operations)) {
     server.registerTool(name, {
       description: operation.description,
@@ -21,7 +21,7 @@ serveStdio(() => {
     })
   }
   server.registerTool('team_open', {
-    title: 'Cross-chat Orchestration', description: 'Open the task inbox and team setup beside this conversation.',
+    title: 'Cross-chat Orchestration', description: 'Open the grouped work-request inbox and team setup beside this conversation.',
     inputSchema: operations.team_read.schema,
     annotations: { readOnlyHint: true, openWorldHint: false },
     _meta: {

@@ -1,7 +1,7 @@
 {
   "name": "team-inbox",
-  "version": "0.1.2",
-  "description": "A shared task panel and coordination workflow for persistent specialist chats.",
+  "version": "0.1.4",
+  "description": "A grouped work-request inbox and coordination workflow for persistent specialist chats.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
