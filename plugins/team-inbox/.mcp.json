@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "team_inbox": {
+      "command": "node",
+      "args": ["dist/server.mjs"],
+      "cwd": "."
+    }
+  }
+}

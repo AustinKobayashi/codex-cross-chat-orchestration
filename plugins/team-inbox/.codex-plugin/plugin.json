@@ -1,0 +1,14 @@
+{
+  "name": "team-inbox",
+  "version": "0.1.2",
+  "description": "A shared task panel and coordination workflow for persistent specialist chats.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Cross-chat Orchestration",
+    "shortDescription": "Coordinate persistent chats",
+    "composerIcon": "./assets/icon.svg",
+    "logo": "./assets/icon.svg",
+    "defaultPrompt": "Use the persistent-team skill to set up a team for this project, with this chat as its orchestrator."
+  }
+}

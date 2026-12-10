@@ -1,0 +1,4 @@
+interface:
+  display_name: "Set up or coordinate a team"
+  short_description: "Start an orchestrator and persistent specialist team"
+  default_prompt: "Use $persistent-team to set up a team for this project, with this chat as its orchestrator."

@@ -1,0 +1,10 @@
+{
+  "name": "persistent-team-local",
+  "interface": { "displayName": "Cross-chat Orchestration" },
+  "plugins": [{
+    "name": "team-inbox",
+    "source": { "source": "local", "path": "./plugins/team-inbox" },
+    "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+    "category": "Productivity"
+  }]
+}

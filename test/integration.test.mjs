@@ -1,0 +1,84 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { Client } from '@modelcontextprotocol/client'
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { createPreviewServer, seedDemo } from '../scripts/preview.mjs'
+import { Store } from '../src/store.mjs'
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { get } from 'node:http'
+import { resolve } from 'node:path'
+
+test('bundled MCP server advertises its panel and serves a real isolated task flow over stdio', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'team-mcp-'))
+  const client = new Client({ name: 'integration-test', version: '1.0.0' })
+  const pluginRoot = resolve('plugins/team-inbox')
+  const manifest = JSON.parse(readFileSync(join(pluginRoot, '.mcp.json'), 'utf8')).mcpServers.team_inbox
+  const transport = new StdioClientTransport({ command: process.execPath, args: manifest.args, cwd: resolve(pluginRoot, manifest.cwd), env: { ...process.env, TEAM_INBOX_DB: join(folder, 'state.sqlite') }, stderr: 'pipe' })
+  t.after(async () => { await client.close()
+    rmSync(folder, { recursive: true, force: true })
+  })
+  await client.connect(transport)
+  const { tools } = await client.listTools()
+  assert.equal(tools.length, 14)
+  assert.deepEqual(tools.find(t => t.name === 'project_update').inputSchema.required, ['project_id', 'chat_id', 'revision', 'instructions'])
+  assert.deepEqual(tools.find(t => t.name === 'role_update').inputSchema.required, ['project_id', 'role_id', 'chat_id', 'revision', 'instructions'])
+  assert.equal(client.getServerVersion().version, '0.1.2')
+  assert.deepEqual(tools.find(t => t.name === 'team_open')._meta['openai/ui'].entrypoints, [{ type: 'thread' }])
+  const resource = await client.readResource({ uri: 'ui://team-inbox/panel.html' })
+  assert.match(resource.contents[0].text, /Cross-chat Orchestration/)
+  assert.equal(resource.contents[0].mimeType, 'text/html;profile=mcp-app')
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args })
+    assert.ok(!result.isError, JSON.stringify(result))
+    return result.structuredContent
+  }
+  await call('project_create', { project_id: 'wire-test', name: 'Wire test', instructions: 'Test only' })
+  await call('role_register', { project_id: 'wire-test', role_id: 'lead', kind: 'orchestrator', name: 'Lead', instructions: 'Coordinate tests', chat_id: 'lead-chat' })
+  await call('role_register', { project_id: 'wire-test', role_id: 'specialist', kind: 'specialist', name: 'Specialist', instructions: 'Test only', chat_id: 'test-chat' })
+  const task = await call('task_create', { project_id: 'wire-test', request_key: 'one', title: 'Test task', owner_role: 'specialist', chat_id: 'test-chat' })
+  const request = await call('request_create', { project_id: 'wire-test', task_id: task.id, chat_id: 'test-chat', request_key: 'input', kind: 'decision', question: 'Proceed?', context: 'A test question' })
+  await call('request_answer', { project_id: 'wire-test', request_id: request.id, answer: 'Yes' })
+  await call('project_update', { project_id: 'wire-test', chat_id: 'lead-chat', revision: 0, instructions: 'Current shared context' })
+  await call('role_update', { project_id: 'wire-test', role_id: 'specialist', chat_id: 'test-chat', revision: 0, instructions: 'Current role scope' })
+  const handoff = await call('role_handoff', { project_id: 'wire-test', role_id: 'specialist' })
+  assert.equal(handoff.project.instructions, 'Current shared context')
+  assert.equal(handoff.role.instructions, 'Current role scope')
+  assert.equal(handoff.role.chat_id, 'test-chat')
+  const stale = await client.callTool({ name: 'project_update', arguments: { project_id: 'wire-test', chat_id: 'lead-chat', revision: 0, instructions: 'Stale context' } })
+  assert.equal(stale.isError, true)
+  assert.match(stale.content[0].text, /Project changed/)
+  const panel = await call('team_open', { project_id: 'wire-test' })
+  assert.equal(panel.tasks[0].requests[0].status, 'answered')
+  await call('request_acknowledge', { project_id: 'wire-test', request_id: request.id, chat_id: 'test-chat' })
+  const bad = await client.callTool({ name: 'request_answer', arguments: { project_id: 'wire-test', request_id: request.id, answer: '' } })
+  assert.equal(bad.isError, true)
+})
+
+test('preview shares real state, persists answers and rejects foreign origins and unsupported mutations', async t => {
+  const store = new Store(':memory:')
+  seedDemo(store)
+  const server = createPreviewServer(store, readFileSync('plugins/team-inbox/dist/panel.html', 'utf8'))
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => { await new Promise(resolve => server.close(resolve))
+    store.close()
+  })
+  const url = `http://127.0.0.1:${server.address().port}`
+  const call = (body, origin = url) => fetch(`${url}/api`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify(body) })
+  const board = await (await call({ name: 'team_read', args: { project_id: 'demo-team' } })).json()
+  assert.equal(board.tasks.length, 3)
+  const question = board.tasks.flatMap(t => t.requests)[0]
+  const saved = await call({ name: 'request_answer', args: { project_id: 'demo-team', request_id: question.id, answer: 'Compact summary' } })
+  assert.equal((await saved.json()).status, 'answered')
+  assert.equal((await call({ name: 'team_read', args: {} }, 'https://unrelated.example')).status, 403)
+  assert.equal((await call({ name: 'role_replace', args: {} })).status, 400)
+  assert.equal((await call({ name: 'project_update', args: {} })).status, 400)
+  assert.equal((await call({ name: 'role_update', args: {} })).status, 400)
+  const foreignHostStatus = await new Promise((resolve, reject) => {
+    get(url, { headers: { Host: 'unrelated.example' } }, response => { response.resume()
+      resolve(response.statusCode)
+    }).on('error', reject)
+  })
+  assert.equal(foreignHostStatus, 403)
+})
