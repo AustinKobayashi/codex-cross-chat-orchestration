@@ -5,6 +5,7 @@ import { sendAnswer } from './answer-action.mjs'
 const root = document.querySelector('#app')
 const preview = window.top === window.self
 let app, board = { projects: [] }, selected, filter = 'active', fingerprint, busy = false, message = ''
+let view = 'work', prFilter = 'prep'
 const expanded = new Map()
 const drafts = new Map()
 const sent = new Set()
@@ -223,9 +224,9 @@ function renderRequest(request, task) {
   return section
 }
 
-function renderBackground(item) {
+function renderBackground(item, prefix = '') {
   if (!item.summary && !item.artifacts.length) return null
-  const { details, summary } = disclosure(`details-${item.id}`, 'history')
+  const { details, summary } = disclosure(`${prefix}details-${item.id}`, 'history')
   summary.append(el('span', '', 'Details'))
   if (item.summary) details.append(el('p', 'progress', item.summary))
   details.append(artifactList(item.artifacts))
@@ -304,6 +305,106 @@ function renderWorkRequest(work, tasks) {
   return details
 }
 
+const prGroup = plan => !plan.observation ? 'prep' : plan.observation.state === 'open' ? 'open' : 'history'
+const roleName = id => board.roles.find(role => role.id === id)?.name || id
+const prDecision = work => work.pr_required === true ? 'PR expected' : work.pr_required === false ? 'No PR needed' : 'PR decision not made'
+
+function planTopics(plan) {
+  const taskTopics = board.tasks.filter(task => plan.task_ids.includes(task.id)).map(task => task.work_request_id)
+  return (board.work_requests || []).filter(work => plan.work_request_ids.includes(work.id) || taskTopics.includes(work.id))
+}
+
+function renderPlan(plan) {
+  const card = el('section', 'pr-card')
+  card.id = `plan-${plan.id}`
+  card.append(el('h2', '', plan.title), el('p', 'byline', `${plan.id} · ${plan.repository} → ${plan.base_branch}`))
+  const ready = plan.prepared_head && plan.ready_head === plan.prepared_head
+  card.append(status(ready ? 'Prepared head ready' : plan.prepared_head ? 'Prepared head not ready' : 'No prepared head', ready ? 'green' : 'neutral'))
+  card.append(el('p', 'pr-scope', plan.scope.length > 160 ? `${plan.scope.slice(0, 157)}...` : plan.scope))
+  card.append(el('p', 'byline', plan.publisher_role ? `Publisher · ${roleName(plan.publisher_role)}` : 'Publisher not assigned'))
+  if (plan.reported_url) {
+    const report = el('div', 'pr-report')
+    report.append(artifactList([{ label: 'Reported PR URL', location: plan.reported_url }]))
+    report.append(el('p', 'subtle', `Reported by ${roleName(plan.reported_by)} · ${plan.reported_at}`))
+    report.append(el('p', 'subtle', plan.reported_authorized ? 'Stored delegate and head readiness matched at report time. This is not verified publication authority.' : 'Publication authorization unverified at report time.'))
+    if (!plan.observation) report.append(status('GitHub state not observed', 'neutral'))
+    card.append(report)
+  }
+  if (plan.observation) {
+    const observed = plan.observation
+    const facts = el('div', 'pr-observation')
+    facts.append(status(`Observed ${observed.draft ? 'draft ' : ''}${observed.state}`, observed.state === 'merged' ? 'green' : observed.state === 'open' ? 'blue' : 'neutral'))
+    facts.append(artifactList([{ label: 'Observed PR', location: observed.url }]))
+    facts.append(el('p', 'subtle', `${observed.source} · ${observed.observed_at}`), el('p', 'subtle', `Recorded by ${roleName(plan.observed_by)}. Snapshot only.`))
+    card.append(facts)
+  }
+  const topics = planTopics(plan)
+  for (const work of topics) card.append(el('p', 'pr-topic subtle', `${work.id} · ${work.title} · ${prDecision(work)}`))
+  const tasks = board.tasks.filter(task => plan.task_ids.includes(task.id))
+  const contributors = el('div', 'pr-contributors')
+  for (const task of tasks) {
+    const row = el('div', 'pr-contribution')
+    row.append(el('p', '', task.title), el('p', 'byline', `${task.id} · ${owner(task)} · ${labels[task.status]}`))
+    contributors.append(row)
+  }
+  if (tasks.length) card.append(el('h3', 'pr-section-title', 'Contributing tasks'), contributors)
+  const background = disclosure(`pr-details-${plan.id}`, 'history pr-details')
+  background.summary.append(el('span', '', 'Details'))
+  background.details.append(el('p', 'progress', plan.scope))
+  background.details.append(el('p', 'subtle', `Prepared head · ${plan.prepared_head || 'Not set'}`), el('p', 'subtle', `Ready head · ${plan.ready_head || 'Not set'}`))
+  if (plan.reported_url) background.details.append(el('p', 'subtle', `Head at first report · ${plan.reported_head || 'Not set'}`))
+  if (plan.observation) {
+    background.details.append(el('p', 'subtle', `Observed head · ${plan.observation.head_sha}`), el('p', 'subtle', `Observed base · ${plan.observation.base_branch} · ${plan.observation.base_sha}`))
+  }
+  for (const task of tasks) {
+    const evidence = renderBackground(task, `${plan.id}-`)
+    if (evidence) {
+      const section = el('div', 'pr-task-evidence')
+      section.append(el('p', 'byline', `${task.id} · ${task.title}`), evidence)
+      background.details.append(section)
+    }
+  }
+  card.append(background.details)
+  return card
+}
+
+function renderPullRequests() {
+  const plans = board.pull_requests || []
+  const filters = el('nav', 'filters')
+  filters.setAttribute('aria-label', 'Pull request filters')
+  for (const [value, label] of [['prep', 'Prep'], ['open', 'Open'], ['history', 'History']]) {
+    const tab = button(`${label} ${plans.filter(plan => prGroup(plan) === value).length}`, () => { prFilter = value
+      render()
+    })
+    tab.id = `pr-filter-${value}`
+    tab.setAttribute('aria-pressed', String(prFilter === value))
+    filters.append(tab)
+  }
+  root.append(filters)
+  const list = el('div')
+  list.id = 'pull-requests'
+  for (const plan of plans.filter(plan => prGroup(plan) === prFilter)) list.append(renderPlan(plan))
+  if (prFilter === 'prep') {
+    const decisions = (board.work_requests || []).filter(work => {
+      const linked = plans.some(plan => planTopics(plan).some(topic => topic.id === work.id))
+      return !linked || work.pr_required === false
+    })
+    if (decisions.length) {
+      const section = el('section', 'pr-card')
+      section.append(el('h2', '', 'Topic delivery decisions'))
+      for (const work of decisions) {
+        const linked = plans.filter(plan => planTopics(plan).some(topic => topic.id === work.id))
+        const row = el('div', 'pr-decision')
+        row.append(el('p', '', work.title), el('p', 'byline', `${work.id} · ${prDecision(work)}`), el('p', 'subtle', linked.length ? `Linked plans: ${linked.map(plan => plan.id).join(', ')}` : 'No linked PR plan'))
+        section.append(row)
+      }
+      list.append(section)
+    }
+  }
+  if (!list.childElementCount) list.append(el('p', 'empty', prFilter === 'prep' ? 'No PR preparation recorded.' : prFilter === 'open' ? 'No PRs observed open.' : 'No PRs observed closed or merged.'))
+  root.append(list)
+}
+
 function render() {
   const focused = document.activeElement
   const focusId = focused?.id
@@ -311,7 +412,7 @@ function render() {
   root.replaceChildren()
   const header = el('header')
   const heading = el('div')
-  heading.append(el('h1', '', 'Work requests'), el('p', 'byline', preview ? 'Cross-chat Orchestration · Preview' : 'Cross-chat Orchestration'))
+  heading.append(el('h1', '', view === 'prs' ? 'Pull requests' : 'Work requests'), el('p', 'byline', preview ? 'Cross-chat Orchestration · Preview' : 'Cross-chat Orchestration'))
   header.append(heading)
   if (board.projects.length) {
     const select = el('select')
@@ -349,6 +450,19 @@ function render() {
     if (preview) root.append(el('p', 'subtle', 'Team setup is available in the installed plugin. This preview does not send chat messages.'))
     return
   }
+  const navigation = el('nav', 'filters view-tabs')
+  navigation.setAttribute('aria-label', 'Inbox views')
+  for (const [value, label] of [['work', 'Work requests'], ['prs', 'PRs']]) {
+    const tab = button(label, () => { view = value
+      render()
+    })
+    tab.id = `view-${value}`
+    tab.setAttribute('aria-pressed', String(view === value))
+    navigation.append(tab)
+  }
+  root.append(navigation)
+  if (view === 'prs') renderPullRequests()
+  else {
   const groups = (board.work_requests || []).map(work => ({ work, tasks: board.tasks.filter(t => t.work_request_id === work.id) }))
   const ungrouped = board.tasks.filter(t => !t.work_request_id)
   const matches = (item, tasks, mode) => mode === 'input' ? tasks.some(t => t.requests.some(r => r.status === 'open')) : mode === 'completed' ? finished(item) : !finished(item)
@@ -376,6 +490,7 @@ function render() {
   }
   if (!list.childElementCount) list.append(el('p', 'empty', filter === 'input' ? 'Nothing needs your input right now.' : filter === 'completed' ? 'Finished work requests and tasks will appear here.' : 'No active work requests or tasks yet.'))
   root.append(list)
+  }
   const footer = el('footer')
   const refreshButton = button('Refresh', () => refresh(true))
   refreshButton.id = 'refresh'

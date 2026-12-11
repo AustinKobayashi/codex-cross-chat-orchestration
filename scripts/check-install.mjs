@@ -55,7 +55,10 @@ try {
     cursor = page.nextCursor
   } while (cursor && !server)
   assert.equal(server?.serverInfo?.version, '0.1.4', 'Installed server did not start at the expected version')
-  assert.equal(Object.keys(server.tools).length, 16)
+  assert.equal(Object.keys(server.tools).length, 18)
+  assert.ok(server.tools.pull_request_create)
+  assert.ok(server.tools.pull_request_update.inputSchema.properties.ready_head)
+  assert.ok(server.tools.work_request_update.inputSchema.properties.pr_required)
   assert.deepEqual(server.tools.project_update.inputSchema.required, ['project_id', 'chat_id', 'revision', 'instructions'])
   assert.deepEqual(server.tools.role_update.inputSchema.required, ['project_id', 'role_id', 'chat_id', 'revision', 'instructions'])
   assert.deepEqual(server.tools.work_request_create.inputSchema.required, ['project_id', 'chat_id', 'request_key', 'title'])
@@ -68,7 +71,7 @@ try {
   }
   assert.deepEqual(server.tools.team_open._meta['openai/ui'].entrypoints, [{ type: 'thread' }])
   assert.ok(server.resources.some(r => r.uri === 'ui://team-inbox/panel.html'))
-  console.log('Verified setup skill, 16 live tools, context update schemas, conversation entrypoint and panel resource')
+  console.log('Verified setup skill, 18 live tools, PR and context update schemas, conversation entrypoint and panel resource')
 } catch (error) {
   console.error(error.message)
   process.exitCode = 1

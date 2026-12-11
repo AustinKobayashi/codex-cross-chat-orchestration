@@ -38,6 +38,28 @@ export function seedDemo(store) {
   run('request_create', { task_id: first.id, chat_id: lead, request_key: 'check-first', kind: 'clarification', question: 'Which result should be checked first?', context: 'A second open question tests keeping other input visible after saving.' })
   run('work_request_update', { work_request_id: active.id, chat_id: lead, revision: 0, status: 'working', next_actor: 'orchestrator', next_action: 'Confirm the outcome after the remaining parallel work finishes.', summary: 'Sample background for the outcome. Full summaries and technical evidence belong after the questions.', artifacts: [{ label: 'Outcome evidence', location: '/sample/evidence/grouped-inbox/complete-outcome-checks-and-supporting-artifact-details.json' }] })
   makeTask('legacy-task', 'Investigate an earlier report', 'review', null, 'working')
+  const updateWork = (work, changes) => run('work_request_update', { work_request_id: work.id, chat_id: lead, revision: run('team_read').work_requests.find(item => item.id === work.id).revision, ...changes })
+  updateWork(active, { pr_required: true })
+  updateWork(confirming, { pr_required: true })
+  updateWork(delivered, { pr_required: false })
+  const expected = makeWork('expected-pr', 'Publish the completed accessibility adjustment')
+  makeTask('accessibility', 'Check keyboard navigation', 'implementation', expected, 'completed')
+  updateWork(expected, { pr_required: true, status: 'review' })
+  makeWork('discussion', 'Decide whether the sample needs another change')
+  const makePlan = (request_key, title, work, task_ids = []) => run('pull_request_create', { request_key, title, scope: 'Keep this sample change focused. Supporting evidence remains on the contributing tasks, including long artifact paths.', repository: 'example/project', base_branch: 'main', publisher_role: 'implementation', work_request_ids: [work.id], task_ids, chat_id: lead })
+  const updatePlan = (plan, changes, chat_id = lead) => run('pull_request_update', { pull_request_id: plan.id, revision: run('team_read').pull_requests.find(item => item.id === plan.id).revision, chat_id, ...changes })
+  const ready = makePlan('focused', 'Group the inbox consistently', active, [first.id, savedTask.id, reviewed.id])
+  updatePlan(ready, { prepared_head: 'a'.repeat(40), ready_head: 'a'.repeat(40) })
+  const reported = makePlan('reported', 'Publish the reviewed package', confirming)
+  updatePlan(reported, { reported_url: 'https://github.com/example/project/pull/12' }, 'demo-review')
+  const changed = makePlan('changed-head', 'Adjust the sample after review', active, [first.id])
+  updatePlan(changed, { prepared_head: 'b'.repeat(40), ready_head: 'b'.repeat(40) })
+  updatePlan(changed, { prepared_head: 'c'.repeat(40) }, 'demo-implementation')
+  const open = makePlan('observed-open', 'Publish the setup reference', delivered)
+  const observed = { url: 'https://github.com/example/project/pull/13', head_sha: 'd'.repeat(40), base_sha: 'e'.repeat(40), base_branch: 'main', state: 'open', draft: false, observed_at: '2026-12-11T10:00:00Z', source: 'Isolated preview fixture' }
+  updatePlan(open, { observation: observed }, 'demo-review')
+  const history = makePlan('observed-merged', 'Ship an earlier sample', delivered)
+  updatePlan(history, { observation: { ...observed, url: 'https://github.com/example/project/pull/14', state: 'merged' } }, 'demo-review')
 }
 
 export function createPreviewServer(store, html) {

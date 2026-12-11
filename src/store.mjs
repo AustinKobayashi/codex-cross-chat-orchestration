@@ -16,6 +16,21 @@ const request = { ...project, request_id: z.uuid() }
 const artifacts = z.array(z.object({ label: text, location: text }).strict()).max(30)
 const children = z.array(z.object({ id: text, assignment: text, status: text }).strict()).max(30)
 const nextAction = { next_actor: key.nullable().optional(), next_action: z.string().trim().min(1).max(300).nullable().optional() }
+const repository = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]+$/).max(200)
+const sha = z.string().regex(/^[a-f0-9]{40}$/)
+const branch = z.string().trim().min(1).max(250)
+const prUrl = z.string().url().max(400)
+const prPlan = {
+  title: z.string().trim().min(1).max(200), scope: z.string().trim().min(1).max(2000), repository, base_branch: branch
+}
+const prLinks = {
+  task_ids: z.array(task.task_id).max(100), work_request_ids: z.array(workRequestId).max(100)
+}
+const observation = z.object({
+  url: prUrl, head_sha: sha, base_sha: sha, base_branch: branch,
+  state: z.enum(['open', 'closed', 'merged']), draft: z.boolean(), observed_at: z.iso.datetime({ offset: true }),
+  source: z.string().trim().min(1).max(300)
+}).strict()
 const define = (description, shape, readOnly = false) => ({ description, schema: z.object(shape).strict(), readOnly })
 
 export const operations = {
@@ -40,7 +55,17 @@ export const operations = {
   work_request_update: define('The current orchestrator updates a user outcome using its current revision. Set next_actor and next_action together, or both null to clear the note. This does not send a message. Complete only after verifying delivery. Completion and cancellation require settled tasks and questions. Neither happens automatically.', {
     ...project, ...actor, work_request_id: workRequestId, revision: z.int().nonnegative(),
     title: text.optional(), status: z.enum(['submitted', 'working', 'review', 'completed', 'cancelled']).optional(),
-    summary: text.optional(), artifacts: artifacts.optional(), ...nextAction
+    summary: text.optional(), artifacts: artifacts.optional(), pr_required: z.boolean().nullable().optional(), ...nextAction
+  }),
+  pull_request_create: define('The current orchestrator records a planned PR. Reuse request_key on uncertain retries. This does not publish or authorize external GitHub actions.', {
+    ...project, ...actor, request_key: key, ...prPlan,
+    task_ids: prLinks.task_ids.default([]), work_request_ids: prLinks.work_request_ids.default([]), publisher_role: key.nullable().default(null)
+  }),
+  pull_request_update: define('Update a planned PR using its current revision. The orchestrator owns scope, readiness and delegation. Scope or prepared-head changes invalidate readiness. URL reports and observations are declared facts, not authenticated GitHub proof or permission to publish.', {
+    ...project, ...actor, pull_request_id: z.string().regex(/^PR-\d+$/), revision: z.int().nonnegative(),
+    title: prPlan.title.optional(), scope: prPlan.scope.optional(), repository: repository.optional(), base_branch: branch.optional(),
+    task_ids: prLinks.task_ids.optional(), work_request_ids: prLinks.work_request_ids.optional(), publisher_role: key.nullable().optional(),
+    prepared_head: sha.nullable().optional(), ready_head: sha.nullable().optional(), reported_url: prUrl.optional(), observation: observation.optional()
   }),
   task_create: define('Register an assignment, optionally beneath a same-project work request, and allocate its stable task ID before dispatch. Reuse request_key on uncertain retries. Retrying never moves an existing task.', {
     ...project, request_key: key, title: text, owner_role: key, ...actor, work_request_id: workRequestId.optional()
@@ -120,6 +145,18 @@ export class Store {
           if (!columns.some(column => column.name === name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} TEXT`)
         }
       }
+      if (!this.all('PRAGMA table_info(work_requests)').some(column => column.name === 'pr_required')) {
+        this.db.exec('ALTER TABLE work_requests ADD COLUMN pr_required INTEGER CHECK(pr_required IN (0, 1) OR pr_required IS NULL)')
+      }
+      this.db.exec(`CREATE TABLE IF NOT EXISTS pull_requests (
+        number INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id), request_key TEXT NOT NULL,
+        title TEXT NOT NULL, scope TEXT NOT NULL, repository TEXT NOT NULL, base_branch TEXT NOT NULL,
+        task_ids TEXT NOT NULL DEFAULT '[]', work_request_ids TEXT NOT NULL DEFAULT '[]', publisher_role TEXT,
+        prepared_head TEXT, ready_head TEXT, reported_url TEXT, reported_by TEXT, reported_at TEXT, reported_head TEXT,
+        reported_authorized INTEGER NOT NULL DEFAULT 0, observation TEXT, observed_by TEXT,
+        revision INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, UNIQUE(project_id, request_key),
+        FOREIGN KEY(project_id, publisher_role) REFERENCES roles(project_id, id)
+      )`)
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -156,7 +193,35 @@ export class Store {
   }
 
   decodeWorkRequest(row) {
-    return { ...row, id: `WORK-${String(row.number).padStart(4, '0')}`, artifacts: JSON.parse(row.artifacts) }
+    return { ...row, id: `WORK-${String(row.number).padStart(4, '0')}`, artifacts: JSON.parse(row.artifacts), pr_required: row.pr_required == null ? null : Boolean(row.pr_required) }
+  }
+
+  decodePullRequest(row) {
+    return { ...row, id: `PR-${String(row.number).padStart(4, '0')}`, task_ids: JSON.parse(row.task_ids), work_request_ids: JSON.parse(row.work_request_ids), observation: row.observation == null ? null : JSON.parse(row.observation), reported_authorized: Boolean(row.reported_authorized) }
+  }
+
+  pullRequest(projectId, id) {
+    const row = this.get('SELECT * FROM pull_requests WHERE project_id = ? AND number = ?', projectId, Number(id.slice(3)))
+    if (!row) throw new Error('Planned PR not found in this project')
+    return this.decodePullRequest(row)
+  }
+
+  checkPullRequestLinks(args) {
+    for (const [field, read] of [['task_ids', id => this.task(args.project_id, id)], ['work_request_ids', id => this.workRequest(args.project_id, id)]]) {
+      if (args[field] === undefined) continue
+      if (new Set(args[field]).size !== args[field].length) throw new Error('PR associations must not contain duplicate IDs')
+      for (const id of args[field]) read(id)
+    }
+    if (args.publisher_role != null) this.role(args.project_id, args.publisher_role)
+  }
+
+  checkPullRequestUrl(value, repo) {
+    const url = new URL(value)
+    const match = url.pathname.match(/^\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)$/)
+    if (url.protocol !== 'https:' || url.host !== 'github.com' || url.username || url.password || url.search || url.hash || !match || match[1].toLowerCase() !== repo.toLowerCase()) {
+      throw new Error('PR URL must identify a GitHub pull request in the planned repository')
+    }
+    return `https://github.com/${match[1].toLowerCase()}/pull/${match[2]}`
   }
 
   workRequest(projectId, id) {
@@ -208,6 +273,7 @@ export class Store {
     return {
       projects, project: selected,
       roles: this.all('SELECT * FROM roles WHERE project_id = ? ORDER BY kind, name', projectId),
+      pull_requests: this.all('SELECT * FROM pull_requests WHERE project_id = ? ORDER BY number DESC', projectId).map(row => this.decodePullRequest(row)),
       work_requests: this.all('SELECT * FROM work_requests WHERE project_id = ? ORDER BY number DESC', projectId).map(row => this.decodeWorkRequest(row)),
       tasks: this.all('SELECT * FROM tasks WHERE project_id = ? ORDER BY number DESC', projectId).map(row => ({
         ...this.decodeTask(row),
@@ -277,6 +343,59 @@ export class Store {
       const role = this.role(a.project_id, a.role_id)
       return { ...board, role, tasks: board.tasks.filter(t => role.kind === 'orchestrator' || t.owner_role === role.id || t.next_actor === role.id) }
     }
+    if (name === 'pull_request_create') {
+      this.checkOrchestrator(a.project_id, a.chat_id)
+      this.checkPullRequestLinks(a)
+      const existing = this.get('SELECT * FROM pull_requests WHERE project_id = ? AND request_key = ?', a.project_id, a.request_key)
+      if (existing) {
+        const row = this.decodePullRequest(existing)
+        for (const field of ['title', 'scope', 'repository', 'base_branch', 'task_ids', 'work_request_ids', 'publisher_role']) {
+          if (JSON.stringify(row[field]) !== JSON.stringify(a[field])) throw new Error('request_key belongs to a different planned PR')
+        }
+        return row
+      }
+      const inserted = this.run('INSERT INTO pull_requests (project_id, request_key, title, scope, repository, base_branch, task_ids, work_request_ids, publisher_role, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', a.project_id, a.request_key, a.title, a.scope, a.repository, a.base_branch, JSON.stringify(a.task_ids), JSON.stringify(a.work_request_ids), a.publisher_role, new Date().toISOString())
+      return this.pullRequest(a.project_id, `PR-${inserted.lastInsertRowid}`)
+    }
+    if (name === 'pull_request_update') {
+      const role = this.get('SELECT * FROM roles WHERE project_id = ? AND chat_id = ?', a.project_id, a.chat_id)
+      if (!role) throw new Error('Chat is not registered in this project')
+      const row = this.pullRequest(a.project_id, a.pull_request_id)
+      if (row.revision !== a.revision) throw new Error('Planned PR changed. Read it again before updating.')
+      const changes = Object.fromEntries(Object.entries(a).filter(([field]) => !['project_id', 'pull_request_id', 'chat_id', 'revision'].includes(field)))
+      if (!Object.keys(changes).length) throw new Error('Supply at least one planned PR update')
+      const planning = ['title', 'scope', 'repository', 'base_branch', 'task_ids', 'work_request_ids', 'publisher_role', 'ready_head']
+      if (planning.some(field => Object.hasOwn(changes, field))) this.checkOrchestrator(a.project_id, a.chat_id)
+      if (Object.hasOwn(changes, 'prepared_head') && role.kind !== 'orchestrator' && role.id !== row.publisher_role) {
+        throw new Error('Only the current orchestrator or designated publisher can report the prepared head')
+      }
+      this.checkPullRequestLinks(a)
+      const next = { ...row, ...changes }
+      const invalidates = ['title', 'scope', 'repository', 'base_branch', 'task_ids', 'work_request_ids', 'prepared_head'].some(field => Object.hasOwn(changes, field) && JSON.stringify(row[field]) !== JSON.stringify(next[field]))
+      if (invalidates && !Object.hasOwn(changes, 'ready_head')) changes.ready_head = null
+      if (changes.ready_head != null && changes.ready_head !== next.prepared_head) throw new Error('Readiness must name the exact prepared head')
+      next.ready_head = changes.ready_head === undefined ? row.ready_head : changes.ready_head
+      const urls = [next.reported_url, next.observation?.url].filter(Boolean).map(url => this.checkPullRequestUrl(url, next.repository))
+      if (new Set(urls).size > 1) throw new Error('Reported URL and observation must identify the same PR')
+      const previousUrl = row.reported_url ?? row.observation?.url
+      if (previousUrl && urls.some(url => url !== this.checkPullRequestUrl(previousUrl, next.repository))) throw new Error('A planned PR keeps its reported GitHub identity')
+      if (Object.hasOwn(changes, 'reported_url')) {
+        changes.reported_url = this.checkPullRequestUrl(changes.reported_url, next.repository)
+        if (row.reported_url === null) {
+          changes.reported_by = role.id
+          changes.reported_at = new Date().toISOString()
+          changes.reported_head = next.prepared_head
+          changes.reported_authorized = Number(role.id === next.publisher_role && next.prepared_head != null && next.ready_head === next.prepared_head)
+        }
+      }
+      if (changes.observation) {
+        changes.observation = { ...changes.observation, url: this.checkPullRequestUrl(changes.observation.url, next.repository) }
+        changes.observed_by = role.id
+      }
+      const entries = Object.entries(changes)
+      this.run(`UPDATE pull_requests SET ${entries.map(([field]) => `${field} = ?`).join(', ')}, revision = revision + 1, updated_at = ? WHERE number = ?`, ...entries.map(([field, value]) => ['task_ids', 'work_request_ids', 'observation'].includes(field) ? JSON.stringify(value) : value), new Date().toISOString(), row.number)
+      return this.pullRequest(a.project_id, a.pull_request_id)
+    }
     if (name === 'work_request_create') {
       this.checkOrchestrator(a.project_id, a.chat_id)
       const existing = this.get('SELECT * FROM work_requests WHERE project_id = ? AND request_key = ?', a.project_id, a.request_key)
@@ -302,7 +421,7 @@ export class Store {
       }
       const changes = Object.entries(a).filter(([key]) => !['project_id', 'work_request_id', 'chat_id', 'revision'].includes(key))
       if (!changes.length) throw new Error('Supply at least one work request update')
-      this.run(`UPDATE work_requests SET ${changes.map(([key]) => `${key} = ?`).join(', ')}, revision = revision + 1, updated_at = ? WHERE number = ?`, ...changes.map(([key, value]) => key === 'artifacts' ? JSON.stringify(value) : value), new Date().toISOString(), row.number)
+      this.run(`UPDATE work_requests SET ${changes.map(([key]) => `${key} = ?`).join(', ')}, revision = revision + 1, updated_at = ? WHERE number = ?`, ...changes.map(([key, value]) => key === 'artifacts' ? JSON.stringify(value) : key === 'pr_required' && value !== null ? Number(value) : value), new Date().toISOString(), row.number)
       return this.workRequest(a.project_id, a.work_request_id)
     }
     if (name === 'task_create') {
