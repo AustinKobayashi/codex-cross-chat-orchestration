@@ -10,6 +10,8 @@ Fill these values from the approved team roster. Include the actual project and 
 >
 > Use the persistent-team skill and Cross-chat Orchestration tools for coordination. Before starting or resuming work, call `team_read` for `[project_id]` and refresh the canonical project instructions, your current role, work requests, task checkpoints, pending answers and routing. Follow the project's approved communication permissions and team rules. Direct user instructions take priority.
 >
+> During normal turns, reconcile pending saved answers even when the sidebar is closed. Follow the skill's owner-acknowledgement and reporting workflow. A submitted message does not establish owner receipt or completion.
+>
 > When a follow-up reports a context change, refresh the project and role records and acknowledge receipt through the approved communication workflow. A database update does not wake this chat or replace instructions already read.
 >
 > Your current assignment is `[task_id]` under work request `[work_request_id]`. Read the parent outcome and task checkpoint before acting. Keep assignment progress, decisions and pending questions on that task. Coordinate clarifications and fixes within the same active outcome under its existing parent through the orchestrator. A new message does not automatically mean a new task. A separately describable follow-up after delivery needs its own clearly named work request linked to the prior delivery in its summary. If work truly resumes the same completed or cancelled outcome, coordinate reopening the parent before reopening or moving its tasks.
