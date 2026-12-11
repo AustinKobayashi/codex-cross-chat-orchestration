@@ -33,6 +33,18 @@ select { max-width: 46%; min-width: 0; background: var(--card); }
 .filters { display: flex; gap: 4px; padding-bottom: 12px; flex-wrap: wrap; }
 .filters button { border-color: transparent; }
 .filters button[aria-pressed="true"] { background: var(--composer); border-color: var(--line); }
+.view-tabs { border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+.pr-card { min-width: 0; border: 1px solid var(--line); background: var(--card); border-radius: var(--border-radius-md, 9px); padding: 13px 14px; margin-bottom: 10px; overflow-wrap: anywhere; }
+.pr-card > .status, .pr-card > .byline, .pr-scope, .pr-topic { margin-top: 6px; }
+.pr-report, .pr-observation, .pr-section-title, .pr-decision { margin-top: 12px; }
+.pr-report .artifacts, .pr-observation .artifacts { margin: 4px 0; }
+.pr-contributors { margin-left: 12px; }
+.pr-contribution { padding: 8px 0; }
+.pr-contribution + .pr-contribution, .pr-decision + .pr-decision { border-top: 1px solid var(--line); }
+.pr-decision + .pr-decision { padding-top: 12px; }
+.pr-task-evidence { margin-top: 12px; }
+.pr-task-evidence > .history { margin-top: 4px; }
+.pr-details > p { margin-top: 8px; }
 .work-request, .ungrouped { border: 1px solid var(--line); background: var(--card); border-radius: var(--border-radius-md, 9px); margin-bottom: 10px; }
 .work-request > summary { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 10px; padding: 13px 14px; }
 summary { list-style: none; }
