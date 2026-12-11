@@ -1,5 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts } from '@modelcontextprotocol/ext-apps'
 import { sendToChat } from './messages.mjs'
+import { sendAnswer } from './answer-action.mjs'
 
 const root = document.querySelector('#app')
 const preview = window.top === window.self
@@ -7,6 +8,8 @@ let app, board = { projects: [] }, selected, filter = 'active', fingerprint, bus
 const expanded = new Map()
 const drafts = new Map()
 const sent = new Set()
+const sending = new Set()
+const sendErrors = new Map()
 const finished = item => ['completed', 'cancelled'].includes(item.status)
 const pending = task => task.requests.filter(r => ['open', 'answered'].includes(r.status)).sort((a, b) => Number(a.status === 'answered') - Number(b.status === 'answered'))
 const inputPriority = task => task.requests.some(r => r.status === 'open') ? 0 : task.requests.some(r => r.status === 'answered') ? 1 : 2
@@ -106,6 +109,42 @@ function attention(tasks, showOwners = true) {
   return node
 }
 
+async function submitAnswer(task, request, answer) {
+  if (sending.size || sent.has(request.id)) return
+  const projectId = selected
+  sending.add(request.id)
+  sendErrors.delete(request.id)
+  notice('')
+  busy = true
+  render()
+  try {
+    const result = await sendAnswer(call, async text => {
+      if (preview) throw new Error('Chat submission is unavailable in this preview.')
+      await sendToChat(app, text)
+    }, { projectId, taskId: task.id, requestId: request.id }, answer)
+    if (result.request) {
+      Object.assign(request, result.request)
+      if (answer !== undefined && request.answer === answer) drafts.delete(request.id)
+    }
+    if (result.submitted) sent.add(request.id)
+    if (result.error) sendErrors.set(request.id, result.error)
+    if (projectId === selected) {
+      notice(result.error || (result.submitted
+        ? 'Submitted to this chat. Owner acknowledgement is still pending.'
+        : 'The question changed. Its current state is shown below.'))
+      try { await refresh(true) }
+      catch { notice(`${message} Could not refresh. Use Refresh to check the saved state.`) }
+    }
+  } finally {
+    sending.delete(request.id)
+    busy = false
+    render()
+    if (projectId === selected && document.activeElement === document.body) {
+      document.getElementById(drafts.has(request.id) ? `answer-${request.id}` : `request-${request.id}`)?.focus()
+    }
+  }
+}
+
 function renderRequest(request, task) {
   const section = el('section', 'question')
   section.id = `request-${request.id}`
@@ -117,6 +156,11 @@ function renderRequest(request, task) {
   if (request.context) section.append(el('p', 'subtle', request.context))
   if (request.blocking && request.status === 'open') section.append(status('Input needed for part of this task', 'amber'))
   section.append(artifactList(request.artifacts))
+  if (sendErrors.has(request.id)) {
+    const error = el('p', 'subtle', sendErrors.get(request.id))
+    error.setAttribute('role', 'alert')
+    section.append(error)
+  }
   if (request.status === 'open') {
     const form = el('form')
     if (request.choices.length) {
@@ -128,6 +172,7 @@ function renderRequest(request, task) {
           input.focus()
         })
         option.id = `choice-${request.id}-${index}`
+        option.disabled = sending.has(request.id)
         choices.append(option)
       }
       form.append(choices)
@@ -138,56 +183,39 @@ function renderRequest(request, task) {
     input.id = `answer-${request.id}`
     input.maxLength = 12000
     input.required = true
+    input.disabled = sending.has(request.id)
     input.placeholder = `Reply to ${owner(task)}...`
     input.value = drafts.get(request.id) || ''
     label.htmlFor = input.id
     input.addEventListener('input', () => drafts.set(request.id, input.value))
-    const submit = el('button', 'primary', 'Save answer')
+    const submit = el('button', 'primary', sending.has(request.id) ? 'Sending...' : 'Send answer')
     submit.id = `save-${request.id}`
     submit.type = 'submit'
+    submit.disabled = sending.size > 0
     const actions = el('div', 'composer-actions')
-    actions.append(el('span', 'subtle', 'Saves for the task owner'), submit)
+    actions.append(el('span', 'subtle', 'Saves your answer and submits to this chat'), submit)
     composer.append(label, input, actions)
     form.append(composer)
     form.addEventListener('submit', async event => {
       event.preventDefault()
-      if (busy) return
       if (!input.value.trim()) {
-        notice('Enter an answer before saving.')
+        notice('Enter an answer before sending.')
         input.focus()
         return
       }
-      submit.disabled = true
-      busy = true
-      try {
-        await call('request_answer', { project_id: selected, request_id: request.id, answer: input.value })
-        drafts.delete(request.id)
-        notice('Answer saved. Owner acknowledgement is still pending.')
-        await refresh(true)
-        document.getElementById(section.id)?.focus()
-      } catch (error) { notice(error.message)
-        input.focus()
-      }
-      finally { busy = false
-        submit.disabled = false
-      }
+      await submitAnswer(task, request, input.value)
     })
     section.append(form)
   } else {
-    section.append(status(request.status === 'answered' ? `Saved · Awaiting acknowledgement from ${owner(task)}` : request.status === 'acknowledged' ? 'Acknowledged' : 'Withdrawn', request.status === 'answered' ? 'blue' : 'neutral'))
+    section.append(status(request.status === 'answered' ? `${sent.has(request.id) ? 'Submitted to this chat' : 'Saved'} · Awaiting acknowledgement from ${owner(task)}` : request.status === 'acknowledged' ? 'Acknowledged' : 'Withdrawn', request.status === 'answered' ? 'blue' : 'neutral'))
     if (request.answer) section.append(el('p', 'answer', request.answer))
     if (request.status === 'answered') {
-      section.append(el('p', 'subtle', preview ? 'Saved in the preview. Chat delivery is available in the installed plugin.' : 'Send this saved answer to the current chat for routing. It may interrupt that chat\'s ongoing work.'))
-      const send = button(sent.has(request.id) ? 'Sent to this chat' : 'Send to this chat', async () => {
-        await sendToChat(app,
-          `I answered a Cross-chat Orchestration request. Read project ${selected}, task ${task.id}, request ${request.id} using team_read. Use the saved answer. If you are the current owner, acknowledge receipt with request_acknowledge. Otherwise, route this answer to the currently registered owner using the authorized team communication workflow. Do not mark the task complete merely because I answered.`
-        )
-        sent.add(request.id)
-        render()
-        notice('Message submitted to this chat. Owner acknowledgement is still pending.')
-      })
+      section.append(el('p', 'subtle', preview ? 'Saved in the preview. Chat delivery is available in the installed plugin.' : sent.has(request.id)
+        ? 'This chat can handle or route the saved answer with the sidebar closed.'
+        : 'Check this chat before retrying. A saved answer may already have been submitted.'))
+      const send = button(sent.has(request.id) ? 'Submitted to this chat' : sending.has(request.id) ? 'Sending...' : 'Retry send', () => submitAnswer(task, request))
       send.id = `send-${request.id}`
-      send.disabled = preview || sent.has(request.id)
+      send.disabled = preview || sent.has(request.id) || sending.size > 0
       section.append(send)
     }
   }
@@ -376,7 +404,7 @@ async function start() {
   }
   await refresh(true)
   setInterval(async () => {
-    if (busy || document.hidden || document.activeElement?.matches('textarea, select')) return
+    if (busy || sending.size || document.hidden || document.activeElement?.matches('textarea, select')) return
     busy = true
     try { await refresh() } catch { notice('Could not refresh. Your last loaded work is still shown.') }
     finally { busy = false }
