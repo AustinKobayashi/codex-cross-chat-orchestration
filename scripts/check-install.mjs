@@ -62,6 +62,10 @@ try {
   assert.deepEqual(server.tools.work_request_update.inputSchema.required, ['project_id', 'chat_id', 'work_request_id', 'revision'])
   assert.ok(server.tools.task_create.inputSchema.properties.work_request_id)
   assert.ok(server.tools.task_update.inputSchema.properties.work_request_id)
+  for (const name of ['task_update', 'work_request_update']) {
+    assert.ok(server.tools[name].inputSchema.properties.next_actor, 'Refresh the server for next-actor updates')
+    assert.ok(server.tools[name].inputSchema.properties.next_action, 'Refresh the server for next-action updates')
+  }
   assert.deepEqual(server.tools.team_open._meta['openai/ui'].entrypoints, [{ type: 'thread' }])
   assert.ok(server.resources.some(r => r.uri === 'ui://team-inbox/panel.html'))
   console.log('Verified setup skill, 16 live tools, context update schemas, conversation entrypoint and panel resource')

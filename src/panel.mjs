@@ -232,6 +232,20 @@ function renderBackground(item) {
   return details
 }
 
+function nextAction(item) {
+  if (!item.next_actor || !item.next_action) return null
+  const actor = board.roles.find(role => role.id === item.next_actor)?.name || item.next_actor
+  const line = el('div', 'next-action')
+  line.append(el('p', '', `Next · ${actor} · ${item.next_action}`))
+  const updated = new Date(item.updated_at)
+  if (!Number.isNaN(updated.getTime())) {
+    const time = el('time', 'subtle', `Updated ${updated.toLocaleString()}`)
+    time.dateTime = item.updated_at
+    line.append(time)
+  }
+  return line
+}
+
 function renderTask(task) {
   const { details, summary } = disclosure(task.id, 'task', pending(task).length > 0)
   const title = el('div', 'task-heading')
@@ -245,6 +259,8 @@ function renderTask(task) {
   summary.append(title, status(open ? 'Needs your input' : answered ? 'Awaiting acknowledgement' : labels[task.status], tone))
   const alerts = attention([task], false)
   if (alerts.childElementCount) title.append(alerts)
+  const next = nextAction(task)
+  if (next) summary.append(next)
   const content = el('div', 'task-detail')
   for (const request of pending(task)) content.append(renderRequest(request, task))
   const background = renderBackground(task)
@@ -275,6 +291,8 @@ function renderWorkRequest(work, tasks) {
   const orchestrator = board.roles.find(r => r.kind === 'orchestrator')?.name || 'Orchestrator'
   if (!alerts.childElementCount && !finished(work) && work.status !== 'review' && tasks.length && tasks.every(finished)) alerts.append(status('Outcome not yet confirmed', 'blue'))
   heading.append(alerts)
+  const next = nextAction(work)
+  if (next) heading.append(next)
   summary.append(heading)
   const children = el('div', 'tasks')
   for (const task of questionFirst(tasks)) children.append(renderTask(task))

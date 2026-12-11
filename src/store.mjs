@@ -15,6 +15,7 @@ const terminal = status => ['completed', 'cancelled'].includes(status)
 const request = { ...project, request_id: z.uuid() }
 const artifacts = z.array(z.object({ label: text, location: text }).strict()).max(30)
 const children = z.array(z.object({ id: text, assignment: text, status: text }).strict()).max(30)
+const nextAction = { next_actor: key.nullable().optional(), next_action: z.string().trim().min(1).max(300).nullable().optional() }
 const define = (description, shape, readOnly = false) => ({ description, schema: z.object(shape).strict(), readOnly })
 
 export const operations = {
@@ -36,19 +37,19 @@ export const operations = {
   work_request_create: define('The current orchestrator registers a user outcome. Reuse request_key on uncertain retries. Does not dispatch tasks.', {
     ...project, ...actor, request_key: key, title: text
   }),
-  work_request_update: define('The current orchestrator updates a user outcome using its current revision. Complete only after verifying delivery. Completion and cancellation require settled tasks and questions. Neither happens automatically.', {
+  work_request_update: define('The current orchestrator updates a user outcome using its current revision. Set next_actor and next_action together, or both null to clear the note. This does not send a message. Complete only after verifying delivery. Completion and cancellation require settled tasks and questions. Neither happens automatically.', {
     ...project, ...actor, work_request_id: workRequestId, revision: z.int().nonnegative(),
     title: text.optional(), status: z.enum(['submitted', 'working', 'review', 'completed', 'cancelled']).optional(),
-    summary: text.optional(), artifacts: artifacts.optional()
+    summary: text.optional(), artifacts: artifacts.optional(), ...nextAction
   }),
   task_create: define('Register an assignment, optionally beneath a same-project work request, and allocate its stable task ID before dispatch. Reuse request_key on uncertain retries. Retrying never moves an existing task.', {
     ...project, request_key: key, title: text, owner_role: key, ...actor, work_request_id: workRequestId.optional()
   }),
-  task_update: define('Record a task checkpoint using its current revision. Set work_request_id to associate or move it, or null to leave it ungrouped. Reopen a finished parent before changing membership or reopening work. Acceptance does not imply starting work.', {
+  task_update: define('Record a task checkpoint using its current revision. Set next_actor and next_action together, or both null to clear the note. This does not send a message or change ownership. Set work_request_id to associate or move it, or null to leave it ungrouped. Reopen a finished parent before changing membership or reopening work. Acceptance does not imply starting work.', {
     ...task, ...actor, revision: z.int().nonnegative(),
     status: z.enum(['submitted', 'accepted', 'working', 'blocked', 'review', 'completed', 'cancelled']).optional(),
     owner_role: key.optional(), summary: text.optional(), checkpoint: text.optional(), workspace: text.optional(), branch: text.optional(),
-    artifacts: artifacts.optional(), children: children.optional(), work_request_id: workRequestId.nullable().optional()
+    artifacts: artifacts.optional(), children: children.optional(), work_request_id: workRequestId.nullable().optional(), ...nextAction
   }),
   request_create: define('Add a user decision, clarification, approval or manual action beneath its task. Keep internal questions out of the inbox.', {
     ...task, ...actor, request_key: key, kind: z.enum(['decision', 'clarification', 'approval', 'action']),
@@ -113,6 +114,12 @@ export class Store {
       if (!this.all('PRAGMA table_info(tasks)').some(column => column.name === 'work_request_number')) {
         this.db.exec('ALTER TABLE tasks ADD COLUMN work_request_number INTEGER REFERENCES work_requests(number)')
       }
+      for (const table of ['tasks', 'work_requests']) {
+        const columns = this.all(`PRAGMA table_info(${table})`)
+        for (const name of ['next_actor', 'next_action']) {
+          if (!columns.some(column => column.name === name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} TEXT`)
+        }
+      }
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -165,6 +172,14 @@ export class Store {
 
   checkDeliveryScope(parent) {
     if (parent && terminal(parent.status)) throw new Error('Reopen the finished work request before changing its task scope or reopening work')
+  }
+
+  checkNextAction(args) {
+    if (!Object.hasOwn(args, 'next_actor') && !Object.hasOwn(args, 'next_action')) return
+    if (args.next_actor === undefined || args.next_action === undefined || (args.next_actor === null) !== (args.next_action === null)) {
+      throw new Error('Supply next_actor and next_action together, or set both to null to clear them')
+    }
+    if (args.next_actor !== null) this.role(args.project_id, args.next_actor)
   }
 
   decodeRequest(row) {
@@ -260,7 +275,7 @@ export class Store {
     if (name === 'role_handoff') {
       const board = this.board(a.project_id)
       const role = this.role(a.project_id, a.role_id)
-      return { ...board, role, tasks: board.tasks.filter(t => role.kind === 'orchestrator' || t.owner_role === role.id) }
+      return { ...board, role, tasks: board.tasks.filter(t => role.kind === 'orchestrator' || t.owner_role === role.id || t.next_actor === role.id) }
     }
     if (name === 'work_request_create') {
       this.checkOrchestrator(a.project_id, a.chat_id)
@@ -276,6 +291,7 @@ export class Store {
       this.checkOrchestrator(a.project_id, a.chat_id)
       const row = this.workRequest(a.project_id, a.work_request_id)
       if (row.revision !== a.revision) throw new Error('Work request changed. Read it again before updating.')
+      this.checkNextAction(a)
       if (terminal(a.status)) {
         if (this.get("SELECT number FROM tasks WHERE work_request_number = ? AND status NOT IN ('completed', 'cancelled')", row.number)) {
           throw new Error('Finish or cancel outstanding tasks before finishing this work request')
@@ -307,6 +323,7 @@ export class Store {
       this.checkActor(row, a.chat_id)
       if (name === 'task_update') {
         if (row.revision !== a.revision) throw new Error('Task changed. Read it again before updating.')
+        this.checkNextAction(a)
         if (a.owner_role) this.role(a.project_id, a.owner_role)
         const parent = row.work_request_id ? this.workRequest(a.project_id, row.work_request_id) : null
         const destination = a.work_request_id ? this.workRequest(a.project_id, a.work_request_id) : null

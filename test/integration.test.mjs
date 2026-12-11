@@ -27,6 +27,11 @@ test('bundled MCP server advertises its panel and serves a real isolated task fl
   assert.deepEqual(tools.find(t => t.name === 'work_request_create').inputSchema.required, ['project_id', 'chat_id', 'request_key', 'title'])
   assert.deepEqual(tools.find(t => t.name === 'work_request_update').inputSchema.required, ['project_id', 'chat_id', 'work_request_id', 'revision'])
   assert.ok(tools.find(t => t.name === 'task_update').inputSchema.properties.work_request_id.anyOf.some(s => s.type === 'null'))
+  for (const name of ['task_update', 'work_request_update']) {
+    const properties = tools.find(tool => tool.name === name).inputSchema.properties
+    assert.ok(properties.next_actor.anyOf.some(schema => schema.type === 'null'))
+    assert.ok(properties.next_action.anyOf.some(schema => schema.type === 'string' && schema.maxLength === 300))
+  }
   assert.equal(client.getServerVersion().version, '0.1.4')
   assert.deepEqual(tools.find(t => t.name === 'team_open')._meta['openai/ui'].entrypoints, [{ type: 'thread' }])
   const resource = await client.readResource({ uri: 'ui://team-inbox/panel.html' })
@@ -60,8 +65,14 @@ test('bundled MCP server advertises its panel and serves a real isolated task fl
   const panel = await call('team_open', { project_id: 'wire-test' })
   assert.equal(panel.tasks[0].requests[0].status, 'answered')
   await call('request_acknowledge', { project_id: 'wire-test', request_id: request.id, chat_id: 'test-chat' })
-  await call('task_update', { project_id: 'wire-test', task_id: task.id, chat_id: 'test-chat', revision: 0, status: 'completed' })
-  assert.equal((await call('work_request_update', { project_id: 'wire-test', work_request_id: work.id, chat_id: 'lead-chat', revision: 0, status: 'completed' })).status, 'completed')
+  await call('task_update', { project_id: 'wire-test', task_id: task.id, chat_id: 'test-chat', revision: 0, status: 'completed', next_actor: 'lead', next_action: 'Verify the result' })
+  const completed = await call('work_request_update', { project_id: 'wire-test', work_request_id: work.id, chat_id: 'lead-chat', revision: 0, status: 'completed', next_actor: 'lead', next_action: 'Report the result' })
+  assert.equal(completed.status, 'completed')
+  const current = await call('team_read', { project_id: 'wire-test' })
+  assert.equal(current.tasks[0].next_actor, 'lead')
+  assert.equal(current.tasks[0].next_action, 'Verify the result')
+  assert.equal(current.work_requests[0].next_action, 'Report the result')
+  await call('work_request_update', { project_id: 'wire-test', work_request_id: work.id, chat_id: 'lead-chat', revision: current.work_requests[0].revision, next_actor: null, next_action: null })
   const bad = await client.callTool({ name: 'request_answer', arguments: { project_id: 'wire-test', request_id: request.id, answer: '' } })
   assert.equal(bad.isError, true)
 })
