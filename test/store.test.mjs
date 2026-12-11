@@ -205,7 +205,7 @@ for (const version of ['0.1.1', '0.1.2']) test(`upgrading a version ${version} d
     rmSync(folder, { recursive: true, force: true })
   })
   for (const table of tables) {
-    const expected = before[table].map(row => ['projects', 'roles'].includes(table) ? { revision: 0, ...row } : table === 'tasks' ? { ...row, work_request_number: null, next_actor: null, next_action: null } : row)
+    const expected = before[table].map(row => ['projects', 'roles'].includes(table) ? { revision: 0, ...row } : table === 'tasks' ? { ...row, work_request_number: null, next_actor: null, next_action: null } : table === 'requests' ? { ...row, work_request_number: null } : row)
     assert.deepEqual(store.all(`SELECT * FROM ${table}`).map(row => ({ ...row })), expected)
   }
   assert.deepEqual(store.execute('team_read', { project_id: 'legacy' }).work_requests, [])

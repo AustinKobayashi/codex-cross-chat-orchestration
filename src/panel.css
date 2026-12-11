@@ -54,6 +54,8 @@ details[open] > summary > .chevron { transform: rotate(45deg); margin-top: 4px; 
 .task > summary { display: grid; grid-template-columns: 14px minmax(0, 1fr) minmax(0, auto); gap: 9px; padding: 12px 0; }
 .task > summary > .status { max-width: 130px; justify-self: end; text-align: left; }
 .next-action { margin-top: 6px; min-width: 0; }
+.thread-recap { margin-top: 6px; }
+.topic-questions { margin: 12px 0; }
 .task > summary > .next-action { grid-column: 2 / -1; margin-top: 0; }
 .task-title { font-size: var(--font-text-md-size, 14px); line-height: var(--font-text-md-line-height, 1.5); }
 .task .byline { display: flex; flex-wrap: wrap; gap: 3px 8px; margin-top: 4px; }

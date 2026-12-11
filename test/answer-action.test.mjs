@@ -7,6 +7,43 @@ import { Store } from '../src/store.mjs'
 import { sendAnswer } from '../src/answer-action.mjs'
 import { sendToChat } from '../src/messages.mjs'
 
+test('topic answers survive uncertain submission and retry against the current orchestrator', async t => {
+  const f = setup(t)
+  const work = f.run('work_request_create', { chat_id: 'lead', request_key: 'topic', title: 'Discuss the next step' })
+  const question = f.run('request_create', { chat_id: 'lead', work_request_id: work.id, request_key: 'choice', kind: 'decision', question: 'Which direction?', context: 'Topic question' })
+  const ids = { projectId: 'test', workRequestId: work.id, requestId: question.id }
+  const first = await sendAnswer(f.call, async () => { throw new Error('Unknown submission') }, ids, 'First direction, with a comment')
+  assert.equal(first.request.status, 'answered')
+  assert.match(first.error, /Submission not confirmed/)
+  f.reopen()
+  f.run('role_replace', { role_id: 'lead', previous_chat_id: 'lead', chat_id: 'replacement', handoff: 'Continue the topic' })
+  let submissions = 0
+  const retry = await sendAnswer(f.call, async message => {
+    submissions++
+    assert.match(message, new RegExp('topic ' + work.id))
+    assert.match(message, /current orchestrator as this topic question's owner/)
+    assert.match(message, /no self-message/)
+  }, ids)
+  assert.equal(retry.submitted, true)
+  assert.equal(retry.request.answer, 'First direction, with a comment')
+  assert.throws(() => f.run('request_acknowledge', { request_id: question.id, chat_id: 'lead' }))
+  f.run('request_acknowledge', { request_id: question.id, chat_id: 'replacement' })
+  const acknowledged = await sendAnswer(f.call, async () => { submissions++ }, ids)
+  assert.equal(acknowledged.request.status, 'acknowledged')
+  assert.equal(submissions, 1)
+})
+
+test('answer actions reject ambiguous or wrong topic parents before saving', async t => {
+  const f = setup(t)
+  let calls = 0
+  for (const ids of [{ ...f.ids, workRequestId: 'WORK-0001' }, { projectId: 'test', workRequestId: 'WORK-0001', requestId: f.ids.requestId }]) {
+    const result = await sendAnswer(f.call, async () => { calls++ }, ids, 'Do not save')
+    assert.ok(result.error)
+  }
+  assert.equal(calls, 0)
+  assert.equal(f.read().status, 'open')
+})
+
 function setup(t) {
   const directory = mkdtempSync(join(tmpdir(), 'team-answer-'))
   const path = join(directory, 'test.sqlite')
