@@ -3,9 +3,12 @@ import { answerMessage } from './messages.mjs'
 export async function sendAnswer(call, submit, ids, answer) {
   let request, sending = false
   const read = async () => {
+    if (Boolean(ids.taskId) === Boolean(ids.workRequestId)) throw new Error('Select exactly one question parent.')
     const board = await call('team_read', { project_id: ids.projectId })
-    const task = board.tasks.find(item => item.id === ids.taskId)
-    const current = task?.requests.find(item => item.id === ids.requestId)
+    const parent = ids.workRequestId
+      ? board.work_requests?.find(item => item.id === ids.workRequestId)
+      : board.tasks.find(item => item.id === ids.taskId)
+    const current = parent?.requests.find(item => item.id === ids.requestId)
     if (!current) throw new Error('The question is unavailable. Refresh the inbox.')
     return current
   }

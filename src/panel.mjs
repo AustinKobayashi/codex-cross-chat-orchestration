@@ -11,11 +11,11 @@ const sent = new Set()
 const sending = new Set()
 const sendErrors = new Map()
 const finished = item => ['completed', 'cancelled'].includes(item.status)
-const pending = task => task.requests.filter(r => ['open', 'answered'].includes(r.status)).sort((a, b) => Number(a.status === 'answered') - Number(b.status === 'answered'))
-const inputPriority = task => task.requests.some(r => r.status === 'open') ? 0 : task.requests.some(r => r.status === 'answered') ? 1 : 2
+const pending = item => (item.requests || []).filter(r => ['open', 'answered'].includes(r.status)).sort((a, b) => Number(a.status === 'answered') - Number(b.status === 'answered'))
+const inputPriority = item => (item.requests || []).some(r => r.status === 'open') ? 0 : (item.requests || []).some(r => r.status === 'answered') ? 1 : 2
 const questionFirst = tasks => tasks.toSorted((a, b) => inputPriority(a) - inputPriority(b))
 const labels = { submitted: 'Queued', accepted: 'Accepted', working: 'In progress', blocked: 'Blocked', review: 'In review', completed: 'Completed', cancelled: 'Cancelled' }
-const owner = task => board.roles.find(r => r.id === task.owner_role)?.name || task.owner_role
+const owner = item => item.owner_role ? board.roles.find(r => r.id === item.owner_role)?.name || item.owner_role : board.roles.find(r => r.kind === 'orchestrator')?.name || 'Orchestrator'
 
 function el(tag, className, text) {
   const node = document.createElement(tag)
@@ -100,7 +100,7 @@ function disclosure(id, className, initiallyOpen = false) {
 function attention(tasks, showOwners = true) {
   const node = el('div', 'attention')
   for (const [state, tone] of [['open', 'amber'], ['answered', 'blue']]) {
-    const relevant = tasks.filter(t => t.requests.some(r => r.status === state))
+    const relevant = tasks.filter(t => (t.requests || []).some(r => r.status === state))
     const count = relevant.reduce((sum, t) => sum + t.requests.filter(r => r.status === state).length, 0)
     if (!count) continue
     const label = state === 'open' ? `${count} ${count === 1 ? 'question needs' : 'questions need'} you` : `${count} ${count === 1 ? 'answer' : 'answers'} awaiting acknowledgement`
@@ -121,7 +121,7 @@ async function submitAnswer(task, request, answer) {
     const result = await sendAnswer(call, async text => {
       if (preview) throw new Error('Chat submission is unavailable in this preview.')
       await sendToChat(app, text)
-    }, { projectId, taskId: task.id, requestId: request.id }, answer)
+    }, { projectId, ...(task.owner_role ? { taskId: task.id } : { workRequestId: task.id }), requestId: request.id }, answer)
     if (result.request) {
       Object.assign(request, result.request)
       if (answer !== undefined && request.answer === answer) drafts.delete(request.id)
@@ -154,7 +154,7 @@ function renderRequest(request, task) {
   section.setAttribute('aria-labelledby', title.id)
   section.append(title)
   if (request.context) section.append(el('p', 'subtle', request.context))
-  if (request.blocking && request.status === 'open') section.append(status('Input needed for part of this task', 'amber'))
+  if (request.blocking && request.status === 'open') section.append(status(task.owner_role ? 'Input needed for part of this task' : 'Input needed for this thread', 'amber'))
   section.append(artifactList(request.artifacts))
   if (sendErrors.has(request.id)) {
     const error = el('p', 'subtle', sendErrors.get(request.id))
@@ -277,28 +277,44 @@ function renderTask(task) {
 }
 
 function renderWorkRequest(work, tasks) {
-  const { details, summary } = disclosure(work.id, 'work-request', tasks.some(t => pending(t).length))
+  const participants = [work, ...tasks]
+  const { details, summary } = disclosure(work.id, 'work-request', participants.some(item => pending(item).length))
   const heading = el('div', 'work-heading')
   heading.append(el('span', 'work-title', work.title))
   const meta = el('div', 'work-meta')
-  const label = work.status === 'review' ? 'Confirming outcome' : work.status === 'completed' ? 'Delivered' : labels[work.status]
-  const tone = work.status === 'completed' ? 'green' : ['working', 'review'].includes(work.status) ? 'blue' : 'neutral'
-  meta.append(status(label, tone), el('span', '', `${tasks.filter(t => t.status === 'completed').length} of ${tasks.length} tasks completed`))
+  const label = finished(work) ? 'Closed' : work.status === 'deferred' ? 'Deferred' : 'Open'
+  meta.append(status(label), el('span', 'identifier', work.id))
+  if (tasks.length) meta.append(el('span', '', `${tasks.filter(t => t.status === 'completed').length} of ${tasks.length} tasks completed`))
+  if (work.status === 'cancelled') meta.append(el('span', '', 'Cancelled'))
   const cancelled = tasks.filter(t => t.status === 'cancelled').length
   if (cancelled) meta.append(el('span', '', `${cancelled} cancelled`))
   heading.append(meta)
-  const alerts = attention(tasks)
+  const alerts = attention(participants)
   const orchestrator = board.roles.find(r => r.kind === 'orchestrator')?.name || 'Orchestrator'
-  if (!alerts.childElementCount && !finished(work) && work.status !== 'review' && tasks.length && tasks.every(finished)) alerts.append(status('Outcome not yet confirmed', 'blue'))
   heading.append(alerts)
   const next = nextAction(work)
   if (next) heading.append(next)
+  if (work.summary) {
+    const recap = work.summary.trim().replace(/\s+/g, ' ')
+    heading.append(el('p', 'thread-recap subtle', recap.length > 300 ? `${recap.slice(0, 300)}... More in Details.` : recap))
+  }
   summary.append(heading)
   const children = el('div', 'tasks')
+  if (pending(work).length) {
+    const questions = el('div', 'topic-questions')
+    for (const request of pending(work)) questions.append(renderRequest(request, work))
+    children.append(questions)
+  }
   for (const task of questionFirst(tasks)) children.append(renderTask(task))
-  if (!tasks.length) children.append(el('p', 'subtle', 'No tasks assigned yet.'))
   const background = renderBackground(work)
   if (background) children.append(background)
+  const history = (work.requests || []).filter(r => ['acknowledged', 'withdrawn'].includes(r.status))
+  if (history.length) {
+    const past = disclosure(`history-${work.id}`, 'history')
+    past.summary.append(el('span', '', `Earlier decisions (${history.length})`))
+    for (const request of history) past.details.append(renderRequest(request, work))
+    children.append(past.details)
+  }
   const footer = el('div', 'work-footer', `Coordinated by ${orchestrator}`)
   details.append(children, footer)
   return details
@@ -311,7 +327,7 @@ function render() {
   root.replaceChildren()
   const header = el('header')
   const heading = el('div')
-  heading.append(el('h1', '', 'Work requests'), el('p', 'byline', preview ? 'Cross-chat Orchestration · Preview' : 'Cross-chat Orchestration'))
+  heading.append(el('h1', '', 'Threads'), el('p', 'byline', preview ? 'Cross-chat Orchestration · Preview' : 'Cross-chat Orchestration'))
   header.append(heading)
   if (board.projects.length) {
     const select = el('select')
@@ -351,10 +367,10 @@ function render() {
   }
   const groups = (board.work_requests || []).map(work => ({ work, tasks: board.tasks.filter(t => t.work_request_id === work.id) }))
   const ungrouped = board.tasks.filter(t => !t.work_request_id)
-  const matches = (item, tasks, mode) => mode === 'input' ? tasks.some(t => t.requests.some(r => r.status === 'open')) : mode === 'completed' ? finished(item) : !finished(item)
+  const matches = (item, tasks, mode) => mode === 'input' ? [item, ...tasks].some(t => (t.requests || []).some(r => r.status === 'open')) : mode === 'completed' ? finished(item) : mode === 'deferred' ? item.status === 'deferred' : !finished(item)
   const filters = el('nav', 'filters')
-  filters.setAttribute('aria-label', 'Work request filters')
-  for (const [value, label] of [['active', 'Active'], ['input', 'Needs you'], ['completed', 'Finished']]) {
+  filters.setAttribute('aria-label', 'Thread filters')
+  for (const [value, label] of [['active', 'Open'], ['deferred', 'Deferred'], ['input', 'Needs you'], ['completed', 'Closed']]) {
     const count = groups.filter(g => matches(g.work, g.tasks, value)).length + ungrouped.filter(t => matches(t, [t], value)).length
     const tab = button(`${label} ${count}`, () => { filter = value
       render()
@@ -374,7 +390,7 @@ function render() {
     for (const task of questionFirst(loose)) section.append(renderTask(task))
     list.append(section)
   }
-  if (!list.childElementCount) list.append(el('p', 'empty', filter === 'input' ? 'Nothing needs your input right now.' : filter === 'completed' ? 'Finished work requests and tasks will appear here.' : 'No active work requests or tasks yet.'))
+  if (!list.childElementCount) list.append(el('p', 'empty', filter === 'input' ? 'Nothing needs your input right now.' : filter === 'completed' ? 'Closed threads and finished tasks will appear here.' : filter === 'deferred' ? 'No deferred threads.' : 'No open threads or tasks yet.'))
   root.append(list)
   const footer = el('footer')
   const refreshButton = button('Refresh', () => refresh(true))
