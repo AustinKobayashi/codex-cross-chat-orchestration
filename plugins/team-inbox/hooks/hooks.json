@@ -1,0 +1,17 @@
+{
+  "description": "Remind registered orchestrators of their role on prompt submission.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${PLUGIN_ROOT}/dist/role-hook.mjs\"",
+            "commandWindows": "node -e \"import(require('node:url').pathToFileURL(require('node:path').join(process.env.PLUGIN_ROOT,'dist/role-hook.mjs')).href)\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}
