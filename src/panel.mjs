@@ -8,7 +8,9 @@ const expanded = new Map()
 const drafts = new Map()
 const sent = new Set()
 const finished = item => ['completed', 'cancelled'].includes(item.status)
-const pending = task => task.requests.filter(r => ['open', 'answered'].includes(r.status))
+const pending = task => task.requests.filter(r => ['open', 'answered'].includes(r.status)).sort((a, b) => Number(a.status === 'answered') - Number(b.status === 'answered'))
+const inputPriority = task => task.requests.some(r => r.status === 'open') ? 0 : task.requests.some(r => r.status === 'answered') ? 1 : 2
+const questionFirst = tasks => tasks.toSorted((a, b) => inputPriority(a) - inputPriority(b))
 const labels = { submitted: 'Queued', accepted: 'Accepted', working: 'In progress', blocked: 'Blocked', review: 'In review', completed: 'Completed', cancelled: 'Cancelled' }
 const owner = task => board.roles.find(r => r.id === task.owner_role)?.name || task.owner_role
 
@@ -92,14 +94,14 @@ function disclosure(id, className, initiallyOpen = false) {
   return { details, summary }
 }
 
-function attention(tasks) {
+function attention(tasks, showOwners = true) {
   const node = el('div', 'attention')
   for (const [state, tone] of [['open', 'amber'], ['answered', 'blue']]) {
     const relevant = tasks.filter(t => t.requests.some(r => r.status === state))
     const count = relevant.reduce((sum, t) => sum + t.requests.filter(r => r.status === state).length, 0)
     if (!count) continue
     const label = state === 'open' ? `${count} ${count === 1 ? 'question needs' : 'questions need'} you` : `${count} ${count === 1 ? 'answer' : 'answers'} awaiting acknowledgement`
-    node.append(status(`${label} · ${[...new Set(relevant.map(owner))].join(', ')}`, tone))
+    node.append(status(showOwners ? `${label} · ${[...new Set(relevant.map(owner))].join(', ')}` : label, tone))
   }
   return node
 }
@@ -111,7 +113,7 @@ function renderRequest(request, task) {
   const title = el('h3', '', request.question)
   title.id = `question-${request.id}`
   section.setAttribute('aria-labelledby', title.id)
-  section.append(title, el('p', 'byline', `Question from ${owner(task)}`))
+  section.append(title)
   if (request.context) section.append(el('p', 'subtle', request.context))
   if (request.blocking && request.status === 'open') section.append(status('Input needed for part of this task', 'amber'))
   section.append(artifactList(request.artifacts))
@@ -193,6 +195,15 @@ function renderRequest(request, task) {
   return section
 }
 
+function renderBackground(item) {
+  if (!item.summary && !item.artifacts.length) return null
+  const { details, summary } = disclosure(`details-${item.id}`, 'history')
+  summary.append(el('span', '', 'Details'))
+  if (item.summary) details.append(el('p', 'progress', item.summary))
+  details.append(artifactList(item.artifacts))
+  return details
+}
+
 function renderTask(task) {
   const { details, summary } = disclosure(task.id, 'task', pending(task).length > 0)
   const title = el('div', 'task-heading')
@@ -204,13 +215,12 @@ function renderTask(task) {
   const answered = task.requests.some(r => r.status === 'answered')
   const tone = open ? 'amber' : answered || ['working', 'review'].includes(task.status) ? 'blue' : task.status === 'completed' ? 'green' : 'neutral'
   summary.append(title, status(open ? 'Needs your input' : answered ? 'Awaiting acknowledgement' : labels[task.status], tone))
-  const alerts = attention([task])
+  const alerts = attention([task], false)
   if (alerts.childElementCount) title.append(alerts)
   const content = el('div', 'task-detail')
-  if (task.summary) content.append(el('p', 'progress', task.summary))
-  content.append(artifactList(task.artifacts))
   for (const request of pending(task)) content.append(renderRequest(request, task))
-  if (!pending(task).length) content.append(el('p', 'subtle', 'No input needed.'))
+  const background = renderBackground(task)
+  if (background) content.append(background)
   const history = task.requests.filter(r => ['acknowledged', 'withdrawn'].includes(r.status))
   if (history.length) {
     const past = disclosure(`history-${task.id}`, 'history')
@@ -235,15 +245,15 @@ function renderWorkRequest(work, tasks) {
   heading.append(meta)
   const alerts = attention(tasks)
   const orchestrator = board.roles.find(r => r.kind === 'orchestrator')?.name || 'Orchestrator'
-  if (!alerts.childElementCount) alerts.append(status(work.status === 'completed' ? `No input needed · Confirmed by ${orchestrator}` : work.status === 'cancelled' ? 'No input needed · Cancelled' : tasks.length && tasks.every(finished) ? 'No input needed · Outcome not yet confirmed' : 'No input needed', tone))
+  if (!alerts.childElementCount && !finished(work) && work.status !== 'review' && tasks.length && tasks.every(finished)) alerts.append(status('Outcome not yet confirmed', 'blue'))
   heading.append(alerts)
   summary.append(heading)
   const children = el('div', 'tasks')
-  if (work.summary) children.append(el('p', 'progress', work.summary))
-  children.append(artifactList(work.artifacts))
-  for (const task of tasks) children.append(renderTask(task))
+  for (const task of questionFirst(tasks)) children.append(renderTask(task))
   if (!tasks.length) children.append(el('p', 'subtle', 'No tasks assigned yet.'))
-  const footer = el('div', 'work-footer', work.status === 'completed' ? `Outcome confirmed by ${orchestrator}` : work.status === 'cancelled' ? `Cancelled by ${orchestrator}` : work.status === 'review' ? `${orchestrator} is confirming delivery.` : `Coordinated by ${orchestrator}`)
+  const background = renderBackground(work)
+  if (background) children.append(background)
+  const footer = el('div', 'work-footer', `Coordinated by ${orchestrator}`)
   details.append(children, footer)
   return details
 }
@@ -315,7 +325,7 @@ function render() {
   if (loose.length) {
     const section = el('section', 'ungrouped')
     section.append(el('h2', '', 'Ungrouped tasks'))
-    for (const task of loose) section.append(renderTask(task))
+    for (const task of questionFirst(loose)) section.append(renderTask(task))
     list.append(section)
   }
   if (!list.childElementCount) list.append(el('p', 'empty', filter === 'input' ? 'Nothing needs your input right now.' : filter === 'completed' ? 'Finished work requests and tasks will appear here.' : 'No active work requests or tasks yet.'))

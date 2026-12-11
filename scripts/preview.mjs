@@ -15,7 +15,7 @@ export function seedDemo(store) {
   const makeWork = (request_key, title) => run('work_request_create', { request_key, title, chat_id: lead })
   const makeTask = (request_key, title, owner_role, work, status) => {
     const task = run('task_create', { request_key, title, owner_role, chat_id: lead, ...(work ? { work_request_id: work.id } : {}) })
-    return run('task_update', { task_id: task.id, chat_id: lead, revision: 0, status })
+    return run('task_update', { task_id: task.id, chat_id: lead, revision: 0, status, summary: 'The sample checks and implementation notes remain available in full here.\nThis background should not precede the question.', artifacts: [{ label: 'Sample evidence', location: `/sample/evidence/${request_key}/a-long-path-with-complete-check-results-and-supporting-notes.json` }] })
   }
   const delivered = makeWork('setup', 'Set up the specialist team')
   makeTask('setup-roles', 'Prepare specialist roles', 'implementation', delivered, 'completed')
@@ -24,15 +24,18 @@ export function seedDemo(store) {
   const confirming = makeWork('publish', 'Publish the plugin')
   makeTask('package', 'Build the package', 'implementation', confirming, 'completed')
   makeTask('package-review', 'Review the package', 'review', confirming, 'completed')
-  run('work_request_update', { work_request_id: confirming.id, chat_id: lead, revision: 0, status: 'review' })
+  run('work_request_update', { work_request_id: confirming.id, chat_id: lead, revision: 0, status: 'review', summary: 'All sample tasks have finished. The outcome still needs explicit confirmation.' })
   const active = makeWork('grouped-inbox', 'Group inbox work by request')
-  makeTask('inbox-review', 'Review grouping and answers', 'review', active, 'accepted')
-  makeTask('inbox-build', 'Build the agreed grouping', 'implementation', active, 'accepted')
   const first = makeTask('inbox-layout', 'Refine the grouped inbox', 'implementation', active, 'working')
-  run('request_create', { task_id: first.id, chat_id: lead, request_key: 'confirmation-detail', kind: 'decision', question: 'How much detail should the summary show?', context: 'Choose the detail that helps you follow this work.', choices: ['Compact summary', 'Full breakdown'] })
+  const savedTask = makeTask('inbox-build', 'Build the agreed grouping', 'implementation', active, 'accepted')
+  makeTask('inbox-review', 'Review grouping and answers', 'review', active, 'completed')
+  const savedOnly = run('request_create', { task_id: savedTask.id, chat_id: lead, request_key: 'saved-only', kind: 'decision', question: 'Which sample should be used?', context: 'This task has a saved answer awaiting its owner.' })
+  run('request_answer', { request_id: savedOnly.id, answer: 'Use the compact sample.' })
   const saved = run('request_create', { task_id: first.id, chat_id: lead, request_key: 'ownership', kind: 'decision', question: 'Should the owning agent remain visible?', context: 'Agent names help you identify who is responsible.' })
   run('request_answer', { request_id: saved.id, answer: 'Keep the agent name visible.' })
-  run('work_request_update', { work_request_id: active.id, chat_id: lead, revision: 0, status: 'working' })
+  run('request_create', { task_id: first.id, chat_id: lead, request_key: 'confirmation-detail', kind: 'decision', question: 'How much detail should the summary show?', context: 'Choose the detail that helps you follow this work.', choices: ['Compact summary', 'Full breakdown'], artifacts: [{ label: 'Question reference', location: 'https://example.com/question-reference' }] })
+  run('request_create', { task_id: first.id, chat_id: lead, request_key: 'check-first', kind: 'clarification', question: 'Which result should be checked first?', context: 'A second open question tests keeping other input visible after saving.' })
+  run('work_request_update', { work_request_id: active.id, chat_id: lead, revision: 0, status: 'working', summary: 'Sample background for the outcome. Full summaries and technical evidence belong after the questions.', artifacts: [{ label: 'Outcome evidence', location: '/sample/evidence/grouped-inbox/complete-outcome-checks-and-supporting-artifact-details.json' }] })
   makeTask('legacy-task', 'Investigate an earlier report', 'review', null, 'working')
 }
 
