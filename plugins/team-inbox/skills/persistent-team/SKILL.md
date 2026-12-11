@@ -53,7 +53,7 @@ The orchestrator coordinates only unless the user explicitly changes that role. 
 
 Register and dispatch assignments through the approved messaging tools, report only the state established by evidence, then end the turn promptly. Successful submission does not establish acceptance, execution or completion. Do not hold the initiating turn open to verify receipt or wait for specialists. Do not run prolonged wait or polling loops unless the user explicitly requests synchronous monitoring.
 
-On the next user request, status question or specialist report, read the relevant task and answer records in a short coordination turn. If needed, take one immediate native status/history snapshot before resending a message. Verify receipt or results from that evidence, update the checkpoint, route dependent work when its prerequisites are met, then yield again. When the project's workflow requires independent review, route the stable handoff to a fitting registered role before outcome confirmation.
+On the next user request, status question or specialist report, read the relevant task and answer records in a short coordination turn. If needed, take one immediate native status/history snapshot before resending a message. Verify receipt or results from that evidence, update the checkpoint, route dependent work when its prerequisites are met, then yield again. Replace or clear a recorded next action only when taking that action, and record what actually happened. Reading a record, acknowledging an answer or completing a contribution does not clear its next action. When the project's workflow requires independent review, route the stable handoff to a fitting registered role before outcome confirmation.
 
 Answer status questions briefly with the known state and any uncertainty. Handle unrelated user requests without waiting for or interrupting independent assignments. If an answer needs specialist investigation, dispatch it and report it as pending. Keep genuine input blockers on their tasks while independent work proceeds.
 
@@ -85,7 +85,11 @@ Temporary built-in subagents are optional and may be used only when the user or 
 
 Save checkpoints at meaningful handoffs, blockers and completion. Include unfinished changes, relevant artifacts, checks actually performed, next steps and child status. Updating a task record does not stop a worker or isolate its filesystem.
 
-Report acceptance, blockers and results to the orchestrator through the approved communication workflow so it can coordinate follow-up work without polling. Updating the task record alone does not send that report or wake the orchestrator.
+Read saved handoffs through `team_read` or `role_handoff` without opening the panel. Updated `role_handoff` includes both tasks owned by the role and tasks naming it as `next_actor`. This read visibility grants no write or answer-acknowledgement rights. Older tools preserve the fields during ordinary updates but cannot write them or provide next-actor filtering.
+
+Before sending a handoff, read the current task revision and save the result, status and next actor/action. Confirm through fresh tool-schema discovery that the running tools expose `next_actor` and `next_action` before writing them. These optional fields on `task_update` and `work_request_update` must be supplied together. Use a registered role ID from the same project and a short action of at most 300 characters. Omit both fields to preserve them, or set both to `null` to clear them after taking the action. Only the task owner or orchestrator may update a task, and only the orchestrator may update a work request. Naming a next actor neither changes ownership nor grants write permission. The fields describe outstanding work, not an agent's running state or message receipt.
+
+Then report acceptance, blockers or results to the orchestrator through the approved communication workflow and yield. Updating the task record alone does not send that report or wake the orchestrator. Message submission does not establish receipt, and a completed contribution does not establish delivery of the parent outcome.
 
 ## Questions, approvals and answers
 
