@@ -11,6 +11,20 @@ Work requests and grouped-task writes require fresh or reloaded 0.1.3 processes.
 
 For an upgrade from 0.1.1, project creation, role replacement and context updates also require fresh or reloaded tools from 0.1.2 or later. Once the revision-column migration runs, an already-running 0.1.1 process cannot create projects with its old positional insert. Its `role_replace` leaves the role revision unchanged, which can allow a stale context update after a handoff. Old reads and ungrouped task operations remain available. Do not use creation operations to replace context updates.
 
+## Orchestrator reminder
+
+The local Codex package includes a `UserPromptSubmit` hook for a chat uniquely registered as `kind=orchestrator`. It reads current role instructions from the database without writing or migrating it. Long instructions are replaced with a `role_handoff` pointer. The reminder adds no project or task history and does not grant permissions, enforce role boundaries or start work. Continue reading `team_read` before starting or resuming assignments.
+
+Build and install using the README steps. Node.js 24.18 or newer must be available to Codex. Review the [hook definition](../../hooks/hooks.json) and its built `dist/role-hook.mjs`, then leave explicit hook trust to the user. Codex skips new or changed untrusted definitions. Installation alone does not grant trust. The CLI's `/hooks` command supports inspection and trust review, as described in the [Codex hook reference](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks). Do not bypass trust or uninstall a working plugin to refresh a hook.
+
+The hook and MCP server must use the same database. Both inherit `TEAM_INBOX_DB` or default to `~/.codex/team-inbox/team.sqlite`. A database override configured only for the MCP server does not configure the hook. Supply the same absolute path to both.
+
+Specialists, unregistered or ambiguously registered chats and child events with `agent_id` receive no reminder. Missing or incompatible databases, lookup failures and malformed or oversized input produce no reminder. The helper does not block work on these failures. Host launch errors and timeouts follow Codex's hook behavior.
+
+Native injection has been observed on an orchestrator's user prompt after explicit hook trust. This does not establish coverage of every input path or strict human-only filtering. Delegated messages may bypass prompt hooks, and the reminder is not reinjected during mid-turn compaction.
+
+Distribution targets GitHub and local installation with the hook included.
+
 ## Set up a team
 
 The user should only need a request such as "Set up a team for this project" or "Make this chat the orchestrator". Supply the setup instructions yourself. Do not return a long prompt for the user to save or paste into another chat.
